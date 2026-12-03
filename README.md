@@ -36,9 +36,16 @@ cd PocketTrack
 
 2. Open the project in Android Studio (File → Open) or import the Gradle project.
 
-3. Let Android Studio sync Gradle. If prompted, install any recommended SDK components.
+3. Create or select a Firebase project and register the Android app with package name
+   `com.example.pockettrack`. Download its `google-services.json` into `app/` before
+   syncing Gradle. This environment-specific file is ignored by Git; CI must supply it
+   too. Enable Google sign-in and Cloud Firestore, register your signing certificate
+   fingerprints, and configure Firestore rules to restrict each user's data to that
+   authenticated user.
 
-4. Run the app on an emulator or device from Android Studio (Run ▶) or via the command line:
+4. Let Android Studio sync Gradle. If prompted, install any recommended SDK components.
+
+5. Run the app on an emulator or device from Android Studio (Run ▶) or via the command line:
 
 ```bash
 ./gradlew installDebug

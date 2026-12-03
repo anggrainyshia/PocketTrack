@@ -1,6 +1,7 @@
 # IntelliJ / Android Studio
 .idea/
 *.iml
+.vscode/
 
 # Gradle
 .gradle/
@@ -8,6 +9,18 @@ build/
 
 # Local config
 local.properties
+.env
+.env.*
+!.env.example
+*.jks
+*.keystore
+keystore.properties
+
+# Firebase configuration is supplied per developer / CI environment
+google-services.json
+
+# Personal assistant permissions
+.claude/settings.local.json
 
 # Kotlin
 .kotlin/
