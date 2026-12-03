@@ -3,6 +3,14 @@ package com.example.pockettrack
 import android.app.Activity
 import android.os.Bundle
 import androidx.activity.compose.setContent
+import androidx.compose.foundation.layout.Box
+import androidx.compose.ui.window.Dialog
+import androidx.compose.ui.window.DialogProperties
+import androidx.compose.ui.window.SecureFlagPolicy
+import androidx.lifecycle.DefaultLifecycleObserver
+import androidx.lifecycle.LifecycleOwner
+import androidx.lifecycle.ProcessLifecycleOwner
+import android.view.WindowManager
 import androidx.activity.enableEdgeToEdge
 import androidx.activity.viewModels
 import androidx.compose.foundation.isSystemInDarkTheme
@@ -23,10 +31,21 @@ import com.example.pockettrack.viewmodel.AppViewModel
 class MainActivity : FragmentActivity() {
     private val vm: AppViewModel by viewModels()
 
+    private val processObserver = object : DefaultLifecycleObserver {
+        override fun onStop(owner: LifecycleOwner) { vm.lock() }
+        override fun onStart(owner: LifecycleOwner) { vm.processRecurringExpenses() }
+    }
+
+    override fun onDestroy() {
+        ProcessLifecycleOwner.get().lifecycle.removeObserver(processObserver)
+        super.onDestroy()
+    }
+
     override fun onCreate(savedInstanceState: Bundle?) {
         installSplashScreen()
         enableEdgeToEdge()
         super.onCreate(savedInstanceState)
+        ProcessLifecycleOwner.get().lifecycle.addObserver(processObserver)
         setContent {
             val themeMode  = vm.themeMode.observeAsState("System").value
             val systemDark = isSystemInDarkTheme()
@@ -51,10 +70,24 @@ class MainActivity : FragmentActivity() {
                 val lockEnabled = vm.lockEnabled.observeAsState(false).value
                 val unlocked    = vm.unlocked.observeAsState(true).value
 
-                if (lockEnabled && !unlocked) {
-                    AppLockScreen(vm = vm, mode = LockMode.VERIFY, onUnlocked = { vm.unlock() })
-                } else {
+                SideEffect {
+                    if (lockEnabled) window.addFlags(WindowManager.LayoutParams.FLAG_SECURE)
+                    else window.clearFlags(WindowManager.LayoutParams.FLAG_SECURE)
+                }
+                Box {
                     AppNavigation(vm)
+                    if (lockEnabled && !unlocked) {
+                        Dialog(
+                            onDismissRequest = {},
+                            properties = DialogProperties(
+                                dismissOnBackPress = false, dismissOnClickOutside = false,
+                                usePlatformDefaultWidth = false, decorFitsSystemWindows = false,
+                                securePolicy = SecureFlagPolicy.SecureOn
+                            )
+                        ) {
+                            AppLockScreen(vm = vm, mode = LockMode.VERIFY, onUnlocked = { vm.unlock() })
+                        }
+                    }
                 }
             }
         }

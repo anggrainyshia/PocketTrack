@@ -275,10 +275,16 @@ fun SettingsScreen(nav: NavController, vm: AppViewModel) {
                             }
                         }
                         HorizontalDivider(color = MaterialTheme.colorScheme.outline.copy(alpha = 0.2f))
+                        if (syncStatus == SyncStatus.ERROR || syncStatus == SyncStatus.OFFLINE) {
+                            TextButton(onClick = { vm.retrySync() }) { Text("Retry sync") }
+                        }
+                        if (!authError.isNullOrEmpty()) {
+                            Text(authError, color = MaterialTheme.colorScheme.error, modifier = Modifier.padding(16.dp))
+                        }
                         SettingsRow(
                             icon     = Icons.Default.Logout,
                             title    = "Sign out",
-                            subtitle = "Local data stays on this device",
+                            subtitle = "Finish syncing, then clear this account from this device",
                             onClick  = { vm.signOut() }
                         )
                     }

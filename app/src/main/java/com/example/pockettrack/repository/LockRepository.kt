@@ -5,6 +5,7 @@ import android.content.SharedPreferences
 import androidx.security.crypto.EncryptedSharedPreferences
 import androidx.security.crypto.MasterKey
 import java.security.MessageDigest
+import com.example.pockettrack.domain.PinAttempts
 
 /**
  * Stores the App Lock PIN (hashed, never plaintext) and lock/biometric toggles in
@@ -66,11 +67,31 @@ class LockRepository(private val context: Context) {
     fun isPinSet(): Boolean = prefs.contains(KEY_PIN_HASH)
 
     fun setPin(pin: String) {
+        require(pin.length == 4 && pin.all { it in '0'..'9' })
+        resetAttempts()
         prefs.edit().putString(KEY_PIN_HASH, hash(pin)).apply()
     }
 
-    fun verifyPin(pin: String): Boolean =
-        prefs.getString(KEY_PIN_HASH, null) == hash(pin)
+    private fun attempts() = PinAttempts(prefs.getInt("pin_failures", 0), prefs.getLong("pin_blocked_until", 0))
+
+    fun retrySeconds(): Long = attempts().remainingSeconds(System.currentTimeMillis())
+
+    fun resetAttempts() {
+        prefs.edit().remove("pin_failures").remove("pin_blocked_until").commit()
+    }
+
+    fun verifyPin(pin: String): Boolean {
+        val state = attempts()
+        val now = System.currentTimeMillis()
+        if (state.remainingSeconds(now) > 0) return false
+        val correct = prefs.getString(KEY_PIN_HASH, null) == hash(pin)
+        if (correct) resetAttempts() else {
+            val next = state.failed(now)
+            prefs.edit().putInt("pin_failures", next.failures)
+                .putLong("pin_blocked_until", next.blockedUntil).commit()
+        }
+        return correct
+    }
 
     fun clearPin() {
         prefs.edit().remove(KEY_PIN_HASH).apply()

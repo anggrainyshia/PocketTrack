@@ -1,211 +1,205 @@
 package com.example.pockettrack.sync
 
 import com.example.pockettrack.data.*
+import androidx.room.withTransaction
+import com.example.pockettrack.repository.ReceiptRepository
 import com.google.firebase.firestore.DocumentChange
 import com.google.firebase.firestore.FirebaseFirestore
 import com.google.firebase.firestore.ListenerRegistration
-import kotlinx.coroutines.CompletableDeferred
-import kotlinx.coroutines.CoroutineScope
-import kotlinx.coroutines.Dispatchers
+import com.google.firebase.firestore.MetadataChanges
+import com.google.firebase.firestore.QuerySnapshot
+import kotlinx.coroutines.*
+import kotlinx.coroutines.channels.Channel
 import kotlinx.coroutines.flow.MutableStateFlow
 import kotlinx.coroutines.flow.StateFlow
-import kotlinx.coroutines.launch
-import kotlinx.coroutines.withTimeout
-import java.util.Collections
+import kotlinx.coroutines.tasks.await
 
 enum class SyncStatus { IDLE, SYNCING, OFFLINE, ERROR }
 
-/**
- * Bidirectional sync between Room (offline cache, source of truth while signed out) and
- * Firestore (source of truth while signed in) for Transaction/Category/Budget/SavingsGoal.
- *
- * Room's Int primary keys stay local-only; each entity's `syncId` (a UUID) is what's used
- * as the Firestore document id and as the cross-device identity. Local foreign keys
- * (categoryId, parentId, recurringSourceId) are translated to/from the referenced row's
- * syncId when crossing the Room/Firestore boundary.
- *
- * Conflict resolution is last-write-wins via `updatedAt` (client epoch millis) — good
- * enough for a personal multi-device app, not clock-skew-proof.
- *
- * Bootstrap ordering on start() is deliberately SEQUENTIAL, not "attach four listeners
- * and hope": categories are pulled and fully settled (including dedup of any legacy
- * duplicates) before transactions/budgets are pulled, because both reference a category
- * by syncId. Attaching all four listeners in parallel (an earlier version of this file
- * did) let a transaction/budget snapshot arrive before its category existed locally,
- * silently dropping the row (`continue`) — and separately, a one-shot `.get()` used to
- * pre-check "is this a new account" could fail transiently right after sign-in, which
- * incorrectly triggered a *second* reseed on top of already-synced data. Both caused a
- * real bug (duplicate categories, transactions vanishing) that's now fixed by only ever
- * trusting a listener's own first snapshot, awaited in order, before moving to the next.
- */
-class FirestoreSyncManager(private val db: AppDatabase) {
-    private val firestore = FirebaseFirestore.getInstance()
-    private val scope = CoroutineScope(Dispatchers.IO)
+/** Room stores local data; each immutable account session owns its listeners and writes. */
+class FirestoreSyncManager(private val db: AppDatabase, private val receipts: ReceiptRepository) {
+    private val firestore by lazy { FirebaseFirestore.getInstance() }
+    @Volatile private var session: SyncSession? = null
     private val listeners = mutableListOf<ListenerRegistration>()
-    private var uid: String? = null
-
-    // syncIds we just wrote locally *because* of an incoming remote change — the
-    // AppRepository push call that follows that local write should be a no-op.
-    private val suppressPush: MutableSet<String> = Collections.synchronizedSet(mutableSetOf())
-
     private val _status = MutableStateFlow(SyncStatus.IDLE)
     val status: StateFlow<SyncStatus> = _status
+    private var lastError: Exception? = null
+    val isReady: Boolean get() = session?.ready?.let { it.isCompleted && !it.isCancelled } == true
 
-    private fun col(name: String) =
-        firestore.collection("users").document(uid ?: error("start() not called")).collection(name)
+    private fun col(owner: SyncSession, name: String) =
+        firestore.collection("users").document(owner.userId).collection(name)
 
-    fun start(userId: String) {
-        if (uid == userId && listeners.isNotEmpty()) return
-        stop()
-        uid = userId
+    suspend fun start(userId: String) {
+        if (session?.userId == userId && session?.job?.isActive == true) return
+        stopAndJoin()
+        val owner = SyncSession(userId)
+        session = owner
+        lastError = null
         _status.value = SyncStatus.SYNCING
-        scope.launch {
-            val categoriesOk = attachAndAwaitFirstSnapshot("categories") { applyCategoryChange(it) }
-            if (!categoriesOk) {
-                // Couldn't even confirm what categories this account has — do NOT guess
-                // (no seeding, no dedup) rather than risk creating duplicates again.
-                _status.value = SyncStatus.ERROR
-                return@launch
+        owner.scope.launch {
+            try {
+                // Durable deletions go first so a restart cannot resurrect a deleted row.
+                db.pendingDeleteDao().getPending().forEach { deleteRemote(owner, it) }
+                attach(owner, "categories", ::applyCategoryChange)
+                if (db.categoryDao().getAllSync().isEmpty()) AppDatabase.seedCategories(db.categoryDao())
+                attach(owner, "transactions", ::applyTransactionChange)
+                attach(owner, "budgets", ::applyBudgetChange)
+                attach(owner, "savingsGoals", ::applyGoalChange)
+                dedupCategories()
+                db.categoryDao().getAllSync().forEach(::pushCategory)
+                db.budgetDao().getAllSync().forEach(::pushBudget)
+                db.transactionDao().getAllSync().forEach(::pushTransaction)
+                db.savingsGoalDao().getAllSync().forEach(::pushGoal)
+                owner.drain()
+                owner.ready.complete(Unit)
+                if (lastError == null) _status.value = SyncStatus.IDLE
+            } catch (e: CancellationException) {
+                throw e
+            } catch (e: Exception) {
+                fail(owner, e)
+                owner.ready.completeExceptionally(e)
             }
-            if (db.categoryDao().getAllSync().isEmpty()) {
-                // Confirmed-empty remote collection — genuinely new cloud account.
-                AppDatabase.seedCategories(db.categoryDao())
-            }
-
-            // Only now — categories fully resolved — pull what references them.
-            listeners += attachAndAwaitFirstSnapshotRegistration("transactions") { applyTransactionChange(it) }
-            listeners += attachAndAwaitFirstSnapshotRegistration("budgets") { applyBudgetChange(it) }
-            listeners += attachAndAwaitFirstSnapshotRegistration("savingsGoals") { applyGoalChange(it) }
-
-            // Local transactions/budgets are now resolved against the *full* (possibly
-            // still-duplicated) category set, so any leftover duplicates from before this
-            // fix can be merged safely — every real reference gets reassigned to the
-            // surviving canonical copy before the loser is deleted.
-            dedupCategories()
-
-            pushAllUnsynced()
         }
     }
 
     fun stop() {
-        listeners.forEach { it.remove() }
-        listeners.clear()
-        uid = null
+        synchronized(listeners) {
+            session?.stop()
+            session = null
+            listeners.forEach { it.remove() }
+            listeners.clear()
+        }
         _status.value = SyncStatus.IDLE
     }
 
-    // ── One-time sweep on sign-in: anything local that predates this sign-in gets
-    //    pushed up so two devices' pre-existing data merges instead of one clobbering
-    //    the other. ──────────────────────────────────────────────────────────────
-    private suspend fun pushAllUnsynced() {
-        db.categoryDao().getAllSync().forEach { pushCategory(it) }
-        db.budgetDao().getAllSync().forEach { pushBudget(it) }
-        db.transactionDao().getAllSync().forEach { pushTransaction(it) }
-        db.savingsGoalDao().getAllSync().forEach { pushGoal(it) }
-        _status.value = SyncStatus.IDLE
+    suspend fun stopAndJoin() {
+        val previous = session
+        stop()
+        previous?.join()
     }
 
-    // Attaches a real-time listener and suspends until its first snapshot has been fully
-    // applied — a listener's first callback always contains every existing doc (as
-    // ADDED), so this is a reliable "pull everything once" that keeps listening
-    // afterward, unlike a separate one-shot .get() (which proved flaky right after
-    // sign-in and, worse, diverged from the listener's own logic). Returns whether it
-    // succeeded within the timeout; caller decides whether to keep the registration.
-    private suspend fun attachAndAwaitFirstSnapshot(
-        collection: String,
-        applyChange: suspend (DocumentChange) -> Unit
-    ): Boolean {
-        val ready = CompletableDeferred<Boolean>()
-        val registration = col(collection).addSnapshotListener { snap, err ->
-            if (err != null) {
-                _status.value = SyncStatus.ERROR
-                if (!ready.isCompleted) ready.complete(false)
-                return@addSnapshotListener
-            }
-            if (snap == null) return@addSnapshotListener
-            scope.launch {
-                for (change in snap.documentChanges) applyChange(change)
-                // Only treat this as "the" first snapshot once it's server-confirmed.
-                // Right after a local data wipe, Firestore can deliver an incomplete,
-                // cache-sourced snapshot on the very first callback (its local
-                // persistence cache was just cleared too) — completing readiness on
-                // that one looked identical to "this collection is empty" and caused a
-                // real bug: an incorrect reseed, and category resolution racing ahead
-                // of the real data for whatever synced next.
-                if (!ready.isCompleted && !snap.metadata.isFromCache) ready.complete(true)
+    /** Do not erase Room on sign-out until every submitted write is acknowledged. */
+    suspend fun awaitSynced() = withTimeout(30_000) {
+        val owner = session ?: return@withTimeout
+        owner.ready.await()
+        owner.drain()
+        lastError?.let { throw it }
+        firestore.waitForPendingWrites().await()
+    }
+
+    private fun fail(owner: SyncSession, error: Exception) {
+        if (session !== owner || !owner.job.isActive) return
+        lastError = error
+        _status.value = SyncStatus.ERROR
+    }
+
+    private fun enqueue(write: suspend (SyncSession) -> Unit) {
+        val owner = session ?: return
+        owner.enqueue {
+            try {
+                _status.value = SyncStatus.SYNCING
+                write(owner)
+                if (lastError == null) _status.value = SyncStatus.IDLE
+            } catch (e: CancellationException) {
+                throw e
+            } catch (e: Exception) {
+                fail(owner, e)
             }
         }
-        listeners += registration
-        // If we time out still waiting on a server round-trip (e.g. offline), proceed
-        // anyway with whatever the cache delivered rather than blocking sign-in forever
-        // — the listener keeps running and will catch up once connectivity returns.
-        return runCatching { withTimeout(20_000) { ready.await() } }.getOrDefault(true)
     }
 
-    // Same as above, but returns the registration directly for call sites that don't
-    // need to branch on success/failure (transactions/budgets/goals: if these time out,
-    // the listener registration itself is still kept and will catch up once it connects).
-    private suspend fun attachAndAwaitFirstSnapshotRegistration(
-        collection: String,
-        applyChange: suspend (DocumentChange) -> Unit
-    ): ListenerRegistration {
+    fun pushDelete(deletion: PendingDelete) = enqueue { owner -> deleteRemote(owner, deletion) }
+
+    private suspend fun deleteRemote(owner: SyncSession, deletion: PendingDelete) {
+        write(owner, deletion.collection, deletion.syncId, deletion.updatedAt,
+            mapOf("isDeleted" to true, "updatedAt" to deletion.updatedAt))
+        db.pendingDeleteDao().acknowledge(deletion.collection, deletion.syncId, deletion.updatedAt)
+    }
+
+    private suspend fun write(owner: SyncSession, name: String, id: String, updatedAt: Long, data: Map<String, Any>) {
+        val ref = col(owner, name).document(id)
+        firestore.runTransaction { transaction ->
+            val remote = transaction.get(ref)
+            if (!remote.exists() || (remote.getLong("updatedAt") ?: 0) < updatedAt) {
+                transaction.set(ref, data)
+            }
+        }.await()
+    }
+
+    /** Metadata events allow an unchanged cache snapshot to become server-confirmed.
+     * Waiting for the server (even offline) prevents false seeding and partial bootstraps.
+     * Each collection's callbacks are applied in arrival order, including later changes.
+     */
+    private suspend fun attach(owner: SyncSession, name: String, apply: suspend (DocumentChange) -> Unit) {
         val ready = CompletableDeferred<Unit>()
-        val registration = col(collection).addSnapshotListener { snap, err ->
-            if (err != null) {
-                _status.value = SyncStatus.ERROR
-                if (!ready.isCompleted) ready.complete(Unit)
-                return@addSnapshotListener
-            }
-            if (snap == null) return@addSnapshotListener
-            scope.launch {
-                for (change in snap.documentChanges) applyChange(change)
-                if (!ready.isCompleted && !snap.metadata.isFromCache) ready.complete(Unit)
+        val snapshots = Channel<QuerySnapshot>(Channel.UNLIMITED)
+        val registration = col(owner, name).addSnapshotListener(MetadataChanges.INCLUDE) { snapshot, error ->
+            if (!owner.job.isActive) return@addSnapshotListener
+            if (error != null) {
+                fail(owner, error)
+                ready.completeExceptionally(error)
+            } else if (snapshot != null) {
+                snapshots.trySend(snapshot)
+                if (snapshot.metadata.isFromCache) _status.value = SyncStatus.OFFLINE
             }
         }
-        runCatching { withTimeout(20_000) { ready.await() } }
-        return registration
+        synchronized(listeners) {
+            if (session === owner && owner.job.isActive) listeners += registration
+            else registration.remove()
+        }
+        owner.scope.launch {
+            try {
+                for (snapshot in snapshots) {
+                    val changes = snapshot.documentChanges.sortedBy { change ->
+                        when (name) {
+                            "categories" -> if (change.document.getString("parentSyncId").isNullOrEmpty()) 0 else 1
+                            "transactions" -> if (change.document.getBoolean("isRecurring") == true) 0 else 1
+                            else -> 0
+                        }
+                    }
+                    db.withTransaction { for (change in changes) apply(change) }
+                    if (!snapshot.metadata.isFromCache) ready.complete(Unit)
+                }
+            } catch (e: CancellationException) {
+                throw e
+            } catch (e: Exception) {
+                fail(owner, e)
+                ready.completeExceptionally(e)
+            } finally {
+                snapshots.cancel()
+            }
+        }
+        ready.await()
     }
 
-    // Merges duplicate (name, type) category rows left over from repeated reseeds (a bug
-    // in an earlier version of this sync engine) — keeps whichever copy is actually
-    // referenced by transactions/budgets (or, failing that, the most recently updated
-    // one), reassigns every reference to it, and deletes the rest both locally and in
-    // Firestore. Safe to call any time since it only ever acts on exact (name, type)
-    // matches and always reassigns real references before deleting.
+    // Preserve the existing repair of categories duplicated by older app versions.
+    // A stable cloud identity makes every device choose the same surviving category.
     private suspend fun dedupCategories() {
-        val all = db.categoryDao().getAllSync()
-        val duplicateGroups = all.groupBy { it.name to it.type }.values.filter { it.size > 1 }
-        if (duplicateGroups.isEmpty()) return
-
-        val allTx = db.transactionDao().getAllSync()
-        val allBudgets = db.budgetDao().getAllSync()
-        val txByCategory = allTx.groupingBy { it.categoryId }.eachCount()
-        val budgetsByCategory = allBudgets.groupingBy { it.categoryId }.eachCount()
-
-        for (group in duplicateGroups) {
-            val canonical = group.maxWithOrNull(
-                compareBy(
-                    { (txByCategory[it.id] ?: 0) + (budgetsByCategory[it.id] ?: 0) },
-                    { it.updatedAt }
-                )
-            ) ?: continue
-
-            for (dup in group) {
-                if (dup.id == canonical.id) continue
-
-                allTx.filter { it.categoryId == dup.id }.forEach { tx ->
-                    val reassigned = tx.copy(categoryId = canonical.id, updatedAt = System.currentTimeMillis())
-                    db.transactionDao().update(reassigned)
-                    pushTransaction(reassigned)
+        db.withTransaction {
+            val groups = db.categoryDao().getAllSync().groupBy { Triple(it.name, it.type, it.parentId) }
+            for (group in groups.values.filter { it.size > 1 }) {
+                val canonical = group.minBy { it.syncId }
+                for (duplicate in group.filter { it.id != canonical.id }) {
+                    db.transactionDao().getAllSync().filter { it.categoryId == duplicate.id }.forEach {
+                        val reassigned = it.copy(categoryId = canonical.id, updatedAt = maxOf(System.currentTimeMillis(), it.updatedAt + 1))
+                        db.transactionDao().update(reassigned)
+                        pushTransaction(reassigned)
+                    }
+                    db.budgetDao().getAllSync().filter { it.categoryId == duplicate.id }.forEach {
+                        val reassigned = it.copy(categoryId = canonical.id, updatedAt = maxOf(System.currentTimeMillis(), it.updatedAt + 1))
+                        db.budgetDao().update(reassigned)
+                        pushBudget(reassigned)
+                    }
+                    db.categoryDao().getAllSync().filter { it.parentId == duplicate.id }.forEach {
+                        val reassigned = it.copy(parentId = canonical.id, updatedAt = maxOf(System.currentTimeMillis(), it.updatedAt + 1))
+                        db.categoryDao().update(reassigned)
+                        pushCategory(reassigned)
+                    }
+                    db.categoryDao().delete(duplicate)
+                    val deletion = PendingDelete("categories", duplicate.syncId, maxOf(System.currentTimeMillis(), duplicate.updatedAt + 1))
+                    db.pendingDeleteDao().insert(deletion)
+                    pushDelete(deletion)
                 }
-                allBudgets.filter { it.categoryId == dup.id }.forEach { b ->
-                    val reassigned = b.copy(categoryId = canonical.id, updatedAt = System.currentTimeMillis())
-                    db.budgetDao().update(reassigned)
-                    pushBudget(reassigned)
-                }
-
-                db.categoryDao().delete(dup)
-                pushCategoryDelete(dup)
             }
         }
     }
@@ -213,10 +207,18 @@ class FirestoreSyncManager(private val db: AppDatabase) {
     // ── Categories ───────────────────────────────────────────────────────────────
     private suspend fun applyCategoryChange(change: DocumentChange) {
         val syncId = change.document.id
-        if (change.type == DocumentChange.Type.REMOVED) {
+        val localDeletion = db.pendingDeleteDao().get("categories", syncId)
+        if (change.type != DocumentChange.Type.REMOVED && change.document.getBoolean("isDeleted") != true &&
+            localDeletion != null && localDeletion.updatedAt >= (change.document.getLong("updatedAt") ?: 0)) return
+        if (change.type == DocumentChange.Type.REMOVED || change.document.getBoolean("isDeleted") == true) {
+            val deletedAt = change.document.getLong("updatedAt") ?: 0L
+            val pending = db.pendingDeleteDao().get("categories", syncId)
+            if (pending == null || pending.updatedAt <= deletedAt) {
+                db.pendingDeleteDao().insert(PendingDelete("categories", syncId, deletedAt, acknowledged = true))
+            }
             db.categoryDao().getBySyncId(syncId)?.let {
-                suppressPush.add(syncId)
-                db.categoryDao().delete(it)
+                if (change.type == DocumentChange.Type.REMOVED ||
+                    (change.document.getLong("updatedAt") ?: 0) >= it.updatedAt) db.categoryDao().delete(it)
             }
             return
         }
@@ -239,16 +241,13 @@ class FirestoreSyncManager(private val db: AppDatabase) {
             syncId = syncId,
             updatedAt = remoteUpdatedAt
         )
-        suppressPush.add(syncId)
         if (existing != null) db.categoryDao().update(entity) else db.categoryDao().insert(entity)
     }
 
     fun pushCategory(c: Category) {
-        if (suppressPush.remove(c.syncId)) return
-        if (uid == null) return
-        scope.launch {
+        enqueue { session ->
             val parentSyncId = if (c.parentId != 0) db.categoryDao().getById(c.parentId)?.syncId else null
-            col("categories").document(c.syncId).set(
+            write(session, "categories", c.syncId, c.updatedAt,
                 mapOf(
                     "name" to c.name, "icon" to c.icon, "color" to c.color,
                     "type" to c.type, "parentSyncId" to (parentSyncId ?: ""),
@@ -258,18 +257,22 @@ class FirestoreSyncManager(private val db: AppDatabase) {
         }
     }
 
-    fun pushCategoryDelete(c: Category) {
-        if (uid == null) return
-        scope.launch { col("categories").document(c.syncId).delete() }
-    }
 
     // ── Budgets ──────────────────────────────────────────────────────────────────
     private suspend fun applyBudgetChange(change: DocumentChange) {
         val syncId = change.document.id
-        if (change.type == DocumentChange.Type.REMOVED) {
+        val localDeletion = db.pendingDeleteDao().get("budgets", syncId)
+        if (change.type != DocumentChange.Type.REMOVED && change.document.getBoolean("isDeleted") != true &&
+            localDeletion != null && localDeletion.updatedAt >= (change.document.getLong("updatedAt") ?: 0)) return
+        if (change.type == DocumentChange.Type.REMOVED || change.document.getBoolean("isDeleted") == true) {
+            val deletedAt = change.document.getLong("updatedAt") ?: 0L
+            val pending = db.pendingDeleteDao().get("budgets", syncId)
+            if (pending == null || pending.updatedAt <= deletedAt) {
+                db.pendingDeleteDao().insert(PendingDelete("budgets", syncId, deletedAt, acknowledged = true))
+            }
             db.budgetDao().getBySyncId(syncId)?.let {
-                suppressPush.add(syncId)
-                db.budgetDao().delete(it)
+                if (change.type == DocumentChange.Type.REMOVED ||
+                    (change.document.getLong("updatedAt") ?: 0) >= it.updatedAt) db.budgetDao().delete(it)
             }
             return
         }
@@ -290,16 +293,13 @@ class FirestoreSyncManager(private val db: AppDatabase) {
             syncId = syncId,
             updatedAt = remoteUpdatedAt
         )
-        suppressPush.add(syncId)
         if (existing != null) db.budgetDao().update(entity) else db.budgetDao().insert(entity)
     }
 
     fun pushBudget(b: Budget) {
-        if (suppressPush.remove(b.syncId)) return
-        if (uid == null) return
-        scope.launch {
-            val catSyncId = db.categoryDao().getById(b.categoryId)?.syncId ?: return@launch
-            col("budgets").document(b.syncId).set(
+        enqueue { session ->
+            val catSyncId = db.categoryDao().getById(b.categoryId)?.syncId ?: return@enqueue
+            write(session, "budgets", b.syncId, b.updatedAt,
                 mapOf(
                     "categorySyncId" to catSyncId, "limitAmount" to b.limitAmount,
                     "currency" to b.currency, "month" to b.month, "updatedAt" to b.updatedAt
@@ -308,18 +308,22 @@ class FirestoreSyncManager(private val db: AppDatabase) {
         }
     }
 
-    fun pushBudgetDelete(b: Budget) {
-        if (uid == null) return
-        scope.launch { col("budgets").document(b.syncId).delete() }
-    }
 
     // ── Transactions ─────────────────────────────────────────────────────────────
     private suspend fun applyTransactionChange(change: DocumentChange) {
         val syncId = change.document.id
-        if (change.type == DocumentChange.Type.REMOVED) {
+        val localDeletion = db.pendingDeleteDao().get("transactions", syncId)
+        if (change.type != DocumentChange.Type.REMOVED && change.document.getBoolean("isDeleted") != true &&
+            localDeletion != null && localDeletion.updatedAt >= (change.document.getLong("updatedAt") ?: 0)) return
+        if (change.type == DocumentChange.Type.REMOVED || change.document.getBoolean("isDeleted") == true) {
+            val deletedAt = change.document.getLong("updatedAt") ?: 0L
+            val pending = db.pendingDeleteDao().get("transactions", syncId)
+            if (pending == null || pending.updatedAt <= deletedAt) {
+                db.pendingDeleteDao().insert(PendingDelete("transactions", syncId, deletedAt, acknowledged = true))
+            }
             db.transactionDao().getBySyncId(syncId)?.let {
-                suppressPush.add(syncId)
-                db.transactionDao().delete(it)
+                if (change.type == DocumentChange.Type.REMOVED ||
+                    (change.document.getLong("updatedAt") ?: 0) >= it.updatedAt) db.transactionDao().delete(it)
             }
             return
         }
@@ -353,22 +357,30 @@ class FirestoreSyncManager(private val db: AppDatabase) {
             recurringYear = (data["recurringYear"] as? Number)?.toInt() ?: 0,
             isAutoGenerated = data["isAutoGenerated"] as? Boolean ?: false,
             recurringSourceId = recurringSourceLocalId,
-            receiptUri = data["receiptUri"] as? String,
+            receiptUri = existing?.receiptUri?.takeIf {
+                existing.receiptStoragePath == data["receiptStoragePath"]
+            },
+            receiptStoragePath = (data["receiptStoragePath"] as? String)?.takeIf { it.isNotBlank() },
             syncId = syncId,
             updatedAt = remoteUpdatedAt
         )
-        suppressPush.add(syncId)
         if (existing != null) db.transactionDao().update(entity) else db.transactionDao().insert(entity)
     }
 
     fun pushTransaction(t: Transaction) {
-        if (suppressPush.remove(t.syncId)) return
-        if (uid == null) return
-        scope.launch {
-            val catSyncId = db.categoryDao().getById(t.categoryId)?.syncId ?: return@launch
+        enqueue { session ->
+            val catSyncId = db.categoryDao().getById(t.categoryId)?.syncId ?: return@enqueue
+            val receiptPath = receipts.upload(session.userId, t)
+            val updatedAt = if (receiptPath != t.receiptStoragePath) maxOf(t.updatedAt + 1, System.currentTimeMillis()) else t.updatedAt
+            if (receiptPath != t.receiptStoragePath) {
+                // A concurrent edit owns the newer attachment; never overwrite it.
+                db.transactionDao().getBySyncId(t.syncId)?.takeIf { it.updatedAt == t.updatedAt }?.let {
+                    db.transactionDao().update(it.copy(receiptStoragePath = receiptPath, updatedAt = updatedAt))
+                }
+            }
             val recurringSourceSyncId = if (t.recurringSourceId != 0)
                 db.transactionDao().getById(t.recurringSourceId)?.syncId else null
-            col("transactions").document(t.syncId).set(
+            write(session, "transactions", t.syncId, updatedAt,
                 mapOf(
                     "title" to t.title, "amount" to t.amount, "type" to t.type,
                     "categorySyncId" to catSyncId, "currency" to t.currency,
@@ -377,24 +389,28 @@ class FirestoreSyncManager(private val db: AppDatabase) {
                     "recurringMonth" to t.recurringMonth, "recurringYear" to t.recurringYear,
                     "isAutoGenerated" to t.isAutoGenerated,
                     "recurringSourceSyncId" to (recurringSourceSyncId ?: ""),
-                    "receiptUri" to (t.receiptUri ?: ""), "updatedAt" to t.updatedAt
+                    "receiptStoragePath" to (receiptPath ?: ""), "updatedAt" to updatedAt
                 )
             )
         }
     }
 
-    fun pushTransactionDelete(t: Transaction) {
-        if (uid == null) return
-        scope.launch { col("transactions").document(t.syncId).delete() }
-    }
 
     // ── Savings goals ────────────────────────────────────────────────────────────
     private suspend fun applyGoalChange(change: DocumentChange) {
         val syncId = change.document.id
-        if (change.type == DocumentChange.Type.REMOVED) {
+        val localDeletion = db.pendingDeleteDao().get("savingsGoals", syncId)
+        if (change.type != DocumentChange.Type.REMOVED && change.document.getBoolean("isDeleted") != true &&
+            localDeletion != null && localDeletion.updatedAt >= (change.document.getLong("updatedAt") ?: 0)) return
+        if (change.type == DocumentChange.Type.REMOVED || change.document.getBoolean("isDeleted") == true) {
+            val deletedAt = change.document.getLong("updatedAt") ?: 0L
+            val pending = db.pendingDeleteDao().get("savingsGoals", syncId)
+            if (pending == null || pending.updatedAt <= deletedAt) {
+                db.pendingDeleteDao().insert(PendingDelete("savingsGoals", syncId, deletedAt, acknowledged = true))
+            }
             db.savingsGoalDao().getBySyncId(syncId)?.let {
-                suppressPush.add(syncId)
-                db.savingsGoalDao().delete(it)
+                if (change.type == DocumentChange.Type.REMOVED ||
+                    (change.document.getLong("updatedAt") ?: 0) >= it.updatedAt) db.savingsGoalDao().delete(it)
             }
             return
         }
@@ -414,15 +430,12 @@ class FirestoreSyncManager(private val db: AppDatabase) {
             syncId = syncId,
             updatedAt = remoteUpdatedAt
         )
-        suppressPush.add(syncId)
         if (existing != null) db.savingsGoalDao().update(entity) else db.savingsGoalDao().insert(entity)
     }
 
     fun pushGoal(g: SavingsGoal) {
-        if (suppressPush.remove(g.syncId)) return
-        if (uid == null) return
-        scope.launch {
-            col("savingsGoals").document(g.syncId).set(
+        enqueue { session ->
+            write(session, "savingsGoals", g.syncId, g.updatedAt,
                 mapOf(
                     "name" to g.name, "icon" to g.icon, "color" to g.color,
                     "targetAmount" to g.targetAmount, "savedAmount" to g.savedAmount,
@@ -432,8 +445,4 @@ class FirestoreSyncManager(private val db: AppDatabase) {
         }
     }
 
-    fun pushGoalDelete(g: SavingsGoal) {
-        if (uid == null) return
-        scope.launch { col("savingsGoals").document(g.syncId).delete() }
-    }
 }

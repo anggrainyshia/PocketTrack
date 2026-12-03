@@ -31,6 +31,8 @@ data class Transaction(
 
     // Persisted content-URI string of an attached receipt photo, if any
     val receiptUri: String? = null,
+    // Authenticated Storage path; local content URIs never leave this device.
+    val receiptStoragePath: String? = null,
 
     // ── Cloud sync fields ────────────────────────────────────────────────
     // Stable cross-device identity, also used as the Firestore document id.

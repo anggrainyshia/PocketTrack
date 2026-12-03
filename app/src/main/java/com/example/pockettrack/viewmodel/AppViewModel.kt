@@ -12,6 +12,12 @@ import com.example.pockettrack.repository.PreferencesRepository
 import com.example.pockettrack.sync.SyncStatus
 import com.google.firebase.auth.FirebaseUser
 import kotlinx.coroutines.Dispatchers
+import kotlinx.coroutines.CancellationException
+import kotlinx.coroutines.TimeoutCancellationException
+import kotlinx.coroutines.sync.Mutex
+import kotlinx.coroutines.sync.withLock
+import com.example.pockettrack.domain.TransactionTotals
+import com.example.pockettrack.work.RecurringExpenseWorker
 import kotlinx.coroutines.flow.first
 import kotlinx.coroutines.launch
 import org.json.JSONArray
@@ -62,6 +68,7 @@ class AppViewModel(app: Application) : AndroidViewModel(app) {
     private val prefs = PreferencesRepository(app)
     private val lockRepo = LockRepository(app)
     private val authRepo = AuthRepository(app)
+    private val accountChanges = Mutex()
 
     // ── Theme mode: persisted via DataStore ───────────────────────────────
     private val _themeMode = MutableLiveData("System")
@@ -97,6 +104,17 @@ class AppViewModel(app: Application) : AndroidViewModel(app) {
     )
     val exchangeRates: LiveData<ExchangeRateUiState> = _exchangeRates
 
+    // A queued action belongs to the account that initiated it, even if it waits
+    // behind sign-out. Never replay captured entities into a different account.
+    private fun mutateCurrentAccount(action: suspend () -> Unit): kotlinx.coroutines.Job {
+        val ownerUid = authRepo.currentUserOrNull()?.uid
+        return viewModelScope.launch {
+            accountChanges.withLock {
+                if (authRepo.currentUserOrNull()?.uid == ownerUid) action()
+            }
+        }
+    }
+
     // ── Transactions ──────────────────────────────────────────────────────
     val allTransactions = repo.allTransactions
     fun txByMonth(m: String)    = repo.getByMonth(m)
@@ -104,48 +122,40 @@ class AppViewModel(app: Application) : AndroidViewModel(app) {
     fun txByCategory(id: Int)   = repo.getByCategory(id)
     fun txByType(t: String)     = repo.getByType(t)
 
-    fun addTransaction(t: Transaction)    = viewModelScope.launch { repo.insertTx(t) }
-    fun updateTransaction(t: Transaction) = viewModelScope.launch { repo.updateTx(t) }
-    fun deleteTransaction(t: Transaction) = viewModelScope.launch { repo.deleteTx(t) }
+    fun addTransaction(t: Transaction)    = mutateCurrentAccount { repo.insertTx(t) }
+    fun updateTransaction(t: Transaction) = mutateCurrentAccount { repo.updateTx(t) }
+    fun deleteTransaction(t: Transaction) = mutateCurrentAccount { repo.deleteTx(t) }
 
     // ── Categories ────────────────────────────────────────────────────────
     val allCategories = repo.allCategories
     val topCategories = repo.topCategories
     fun subCategories(pid: Int)        = repo.subCategories(pid)
-    fun addCategory(c: Category)       = viewModelScope.launch { repo.insertCat(c) }
-    fun updateCategory(c: Category)    = viewModelScope.launch { repo.updateCat(c) }
-    fun deleteCategory(c: Category)    = viewModelScope.launch { repo.deleteCat(c) }
+    fun addCategory(c: Category)       = mutateCurrentAccount { repo.insertCat(c) }
+    fun updateCategory(c: Category)    = mutateCurrentAccount { repo.updateCat(c) }
+    fun deleteCategory(c: Category)    = mutateCurrentAccount { repo.deleteCat(c) }
 
     // ── Budgets ───────────────────────────────────────────────────────────
     val allBudgets = repo.allBudgets
     fun budgetsByMonth(m: String) = repo.budgetsByMonth(m)
-    fun addBudget(b: Budget)      = viewModelScope.launch { repo.insertBudget(b) }
-    fun updateBudget(b: Budget)   = viewModelScope.launch { repo.updateBudget(b) }
-    fun deleteBudget(b: Budget)   = viewModelScope.launch { repo.deleteBudget(b) }
+    fun addBudget(b: Budget)      = mutateCurrentAccount { repo.insertBudget(b) }
+    fun updateBudget(b: Budget)   = mutateCurrentAccount { repo.updateBudget(b) }
+    fun deleteBudget(b: Budget)   = mutateCurrentAccount { repo.deleteBudget(b) }
 
-    fun copyBudgetsFromMonth(fromMonth: String, toMonth: String) {
-        viewModelScope.launch {
-            repo.getBudgetsByMonthSync(fromMonth).forEach { b ->
-                repo.insertBudget(
-                    b.copy(
-                        id = 0, month = toMonth,
-                        syncId = java.util.UUID.randomUUID().toString(),
-                        updatedAt = System.currentTimeMillis()
-                    )
-                )
-            }
+    fun copyBudgetsFromMonth(fromMonth: String, toMonth: String) = mutateCurrentAccount {
+        repo.getBudgetsByMonthSync(fromMonth).forEach { b ->
+            repo.insertBudget(
+                b.copy(id = 0, month = toMonth, syncId = java.util.UUID.randomUUID().toString(),
+                    updatedAt = System.currentTimeMillis())
+            )
         }
     }
 
     // ── Savings goals ─────────────────────────────────────────────────────
     val allGoals = repo.allGoals
-    fun addGoal(g: SavingsGoal)    = viewModelScope.launch { repo.insertGoal(g) }
-    fun updateGoal(g: SavingsGoal) = viewModelScope.launch { repo.updateGoal(g) }
-    fun deleteGoal(g: SavingsGoal) = viewModelScope.launch { repo.deleteGoal(g) }
-    fun addToGoal(g: SavingsGoal, amount: Double) =
-        viewModelScope.launch {
-            repo.updateGoal(g.copy(savedAmount = g.savedAmount + amount, updatedAt = System.currentTimeMillis()))
-        }
+    fun addGoal(g: SavingsGoal)    = mutateCurrentAccount { repo.insertGoal(g) }
+    fun updateGoal(g: SavingsGoal) = mutateCurrentAccount { repo.updateGoal(g) }
+    fun deleteGoal(g: SavingsGoal) = mutateCurrentAccount { repo.deleteGoal(g) }
+    fun addToGoal(g: SavingsGoal, amount: Double) = mutateCurrentAccount { repo.addToGoal(g.syncId, amount) }
 
     // ── Home scope: Year → Month(nullable) selector ─────────────────────────
     private val _selectedYear = MutableLiveData(LocalDate.now().year)
@@ -206,6 +216,8 @@ class AppViewModel(app: Application) : AndroidViewModel(app) {
     fun disableLock() {
         lockRepo.clearPin()
         lockRepo.setLockEnabled(false)
+        lockRepo.setBiometricEnabled(false)
+        _biometricEnabled.value = false
         _lockEnabled.value = false
         _unlocked.value = true
     }
@@ -217,7 +229,9 @@ class AppViewModel(app: Application) : AndroidViewModel(app) {
 
     fun verifyPin(pin: String): Boolean = lockRepo.verifyPin(pin)
 
-    fun unlock() { _unlocked.value = true }
+    fun unlock() { lockRepo.resetAttempts(); _unlocked.value = true }
+    fun lock() { if (lockRepo.isLockEnabled()) _unlocked.value = false }
+    fun pinRetrySeconds(): Long = lockRepo.retrySeconds()
 
     // ── Cloud Sync (Firebase Auth + Firestore) ──────────────────────────────
     private val _authUser = MutableLiveData<FirebaseUser?>(authRepo.currentUserOrNull())
@@ -247,36 +261,65 @@ class AppViewModel(app: Application) : AndroidViewModel(app) {
      */
     fun signOut() {
         viewModelScope.launch {
-            repo.syncManager.stop()
-            repo.clearAllLocalData()
-            prefs.setLastSyncedUid(null)
-            authRepo.signOut()
+            accountChanges.withLock {
+                try {
+                    repo.syncManager.awaitSynced()
+                    repo.syncManager.stopAndJoin()
+                    repo.clearAllLocalData()
+                    repo.receipts.clearCache()
+                    prefs.setLastSyncedUid(null)
+                    authRepo.signOut()
+                } catch (e: TimeoutCancellationException) {
+                    _authError.value = "Sync hasn't finished. Connect to the internet and retry before signing out."
+                } catch (e: CancellationException) {
+                    throw e
+                } catch (e: Exception) {
+                    _authError.value = "Couldn't finish syncing. Your local data has been kept. Retry sync before signing out."
+                }
+            }
+        }
+    }
+
+    fun retrySync() = viewModelScope.launch {
+        _authError.value = null
+        accountChanges.withLock {
+            authRepo.currentUserOrNull()?.let {
+                repo.syncManager.stopAndJoin()
+                repo.syncManager.start(it.uid)
+            }
         }
     }
 
     init {
         viewModelScope.launch {
+            repo.syncManager.status.collect { status ->
+                _syncStatus.postValue(status)
+                if (status == SyncStatus.IDLE) processRecurringExpenses()
+            }
+        }
+        viewModelScope.launch {
             authRepo.currentUser.collect { user ->
-                _authUser.postValue(user)
-                if (user != null) {
-                    val lastUid = prefs.lastSyncedUidFlow.first()
-                    if (lastUid != null && lastUid != user.uid) {
-                        // A different account just signed in on this device — clear the
-                        // previous account's local data first so it can't get swept up
-                        // and pushed into the new account's Firestore. Don't reseed
-                        // defaults here — syncManager.start() below pulls whatever this
-                        // account already has, and only seeds if it's genuinely new.
-                        repo.clearAllLocalData(reseedDefaults = false)
+                accountChanges.withLock {
+                    repo.syncManager.stopAndJoin()
+                    _authUser.postValue(user)
+                    if (user != null) {
+                        val lastUid = prefs.lastSyncedUidFlow.first()
+                        if (lastUid != null && lastUid != user.uid) {
+                            repo.clearAllLocalData(reseedDefaults = false)
+                            repo.receipts.clearCache()
+                        }
+                        prefs.setLastSyncedUid(user.uid)
+                        repo.syncManager.start(user.uid)
                     }
-                    prefs.setLastSyncedUid(user.uid)
-                    repo.syncManager.start(user.uid)
-                    viewModelScope.launch { repo.syncManager.status.collect { _syncStatus.postValue(it) } }
-                } else {
-                    repo.syncManager.stop()
-                    _syncStatus.postValue(SyncStatus.IDLE)
                 }
             }
         }
+        RecurringExpenseWorker.schedule(app)
+    }
+
+    override fun onCleared() {
+        repo.syncManager.stop()
+        super.onCleared()
     }
 
     // ── Export & backup ──────────────────────────────────────────────────
@@ -358,46 +401,20 @@ class AppViewModel(app: Application) : AndroidViewModel(app) {
     }
 
     // ── Recurring expense engine ──────────────────────────────────────────
-    fun processRecurringExpenses() {
-        viewModelScope.launch(Dispatchers.IO) {
-            val today     = LocalDate.now()
-            val templates = repo.getRecurringExpenses()
-            val allTx     = repo.getAllSync()
-            val currentYM = "${today.year}-${today.monthValue.toString().padStart(2, '0')}"
-
-            templates.forEach { template ->
-                if (template.recurringDay != today.dayOfMonth) return@forEach
-
-                val startYM = "${template.recurringYear}-${template.recurringMonth.toString().padStart(2, '0')}"
-                if (currentYM < startYM) return@forEach
-
-                val alreadyDone = allTx.any {
-                    it.isAutoGenerated && it.recurringSourceId == template.id && it.date.startsWith(currentYM)
-                }
-                if (alreadyDone) return@forEach
-
-                repo.insertTx(
-                    template.copy(
-                        id = 0, date = today.toString(),
-                        isRecurring = false, isAutoGenerated = true,
-                        recurringSourceId = template.id,
-                        note = if (template.note.isBlank()) "Auto-deducted recurring expense"
-                               else "${template.note} (auto)",
-                        // A new row needs its own sync identity — .copy() would otherwise
-                        // clone the recurring template's syncId, colliding in Firestore.
-                        syncId = java.util.UUID.randomUUID().toString(),
-                        updatedAt = System.currentTimeMillis()
-                    )
-                )
-            }
+    fun processRecurringExpenses() = viewModelScope.launch(Dispatchers.IO) {
+        accountChanges.withLock {
+            if (authRepo.currentUserOrNull() == null || repo.syncManager.isReady) repo.processRecurringExpenses()
         }
     }
+
+    suspend fun receiptUri(localUri: String?, storagePath: String?): Uri =
+        repo.receipts.viewUri(localUri, storagePath)
 
     // ── Derived stats ─────────────────────────────────────────────────────
     val currentMonth: String get() = LocalDate.now().toString().substring(0, 7)
 
     fun totalInCurrency(list: List<Transaction>, type: String, toCurrency: String): Double =
-        list.filter { it.type == type }.sumOf { CurrencyManager.fromUsd(it.amountInUsd, toCurrency) }
+        CurrencyManager.fromUsd(TransactionTotals.usdTotal(list, type), toCurrency)
 
     fun balanceInCurrency(list: List<Transaction>, toCurrency: String): Double {
         val inc = totalInCurrency(list, "Income", toCurrency)
@@ -406,7 +423,7 @@ class AppViewModel(app: Application) : AndroidViewModel(app) {
     }
 
     fun spendingByCategory(list: List<Transaction>, toCurrency: String): Map<Int, Double> =
-        list.filter { it.type == "Expense" }
+        list.filter { !it.isRecurring && it.type == "Expense" }
             .groupBy { it.categoryId }
             .mapValues { (_, txs) -> txs.sumOf { CurrencyManager.fromUsd(it.amountInUsd, toCurrency) } }
 
@@ -415,7 +432,7 @@ class AppViewModel(app: Application) : AndroidViewModel(app) {
             LocalDate.now().minusMonths(it.toLong()).toString().substring(0, 7)
         }
         return months.map { m ->
-            val txs = list.filter { it.date.startsWith(m) }
+            val txs = list.filter { !it.isRecurring && it.date.startsWith(m) }
             val inc = txs.filter { it.type == "Income"  }.sumOf { CurrencyManager.fromUsd(it.amountInUsd, toCurrency) }
             val exp = txs.filter { it.type == "Expense" }.sumOf { CurrencyManager.fromUsd(it.amountInUsd, toCurrency) }
             m.substring(5) to Pair(inc, exp)

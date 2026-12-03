@@ -11,6 +11,7 @@ import androidx.compose.material.icons.filled.AttachFile
 import androidx.compose.material.icons.filled.Close
 import androidx.compose.material.icons.filled.DateRange
 import androidx.compose.material.icons.filled.Repeat
+import androidx.compose.material.icons.filled.Visibility
 import androidx.compose.material3.*
 import androidx.compose.runtime.*
 import androidx.compose.runtime.livedata.observeAsState
@@ -28,6 +29,10 @@ import com.example.pockettrack.data.Transaction
 import com.example.pockettrack.viewmodel.AppViewModel
 import com.example.pockettrack.viewmodel.CurrencyManager
 import java.time.LocalDate
+import android.content.Intent
+import android.widget.Toast
+import kotlinx.coroutines.CancellationException
+import kotlinx.coroutines.launch
 
 @OptIn(ExperimentalMaterial3Api::class, ExperimentalLayoutApi::class)
 @Composable
@@ -36,6 +41,14 @@ fun AddTransactionScreen(nav: NavController, vm: AppViewModel, editId: Int? = nu
     val allTx       = vm.allTransactions.observeAsState(emptyList()).value
     val existing    = allTx.find { it.id == editId }
     val context     = LocalContext.current
+    val receiptScope = rememberCoroutineScope()
+    if (editId != null && existing == null) {
+        Column(Modifier.fillMaxSize().padding(24.dp)) {
+            Text(if (vm.allTransactions.value == null) "Loading transaction…" else "Transaction unavailable")
+            TextButton(onClick = { nav.popBackStack() }) { Text("Back") }
+        }
+        return
+    }
 
     var title       by remember { mutableStateOf(existing?.title ?: "") }
     var amount      by remember { mutableStateOf(existing?.amount?.toString() ?: "") }
@@ -45,17 +58,27 @@ fun AddTransactionScreen(nav: NavController, vm: AppViewModel, editId: Int? = nu
     var date        by remember { mutableStateOf(existing?.date ?: LocalDate.now().toString()) }
     var selCatId    by remember { mutableIntStateOf(existing?.categoryId ?: 0) }
     var receiptUri  by remember { mutableStateOf(existing?.receiptUri) }
+    var receiptStoragePath by remember { mutableStateOf(existing?.receiptStoragePath) }
+    var receiptLoading by remember { mutableStateOf(false) }
 
     val photoPicker = rememberLauncherForActivityResult(
         ActivityResultContracts.PickVisualMedia()
     ) { uri ->
         if (uri != null) {
+            val size = runCatching {
+                context.contentResolver.openAssetFileDescriptor(uri, "r")?.use { it.length }
+            }.getOrNull() ?: -1L
+            if (size >= 10 * 1024 * 1024) {
+                Toast.makeText(context, "Choose a receipt image smaller than 10 MB", Toast.LENGTH_LONG).show()
+                return@rememberLauncherForActivityResult
+            }
             runCatching {
                 context.contentResolver.takePersistableUriPermission(
                     uri, android.content.Intent.FLAG_GRANT_READ_URI_PERMISSION
                 )
             }
             receiptUri = uri.toString()
+            receiptStoragePath = null
         }
     }
     var showDialog      by remember { mutableStateOf(false) }
@@ -368,13 +391,29 @@ fun AddTransactionScreen(nav: NavController, vm: AppViewModel, editId: Int? = nu
                 Column(Modifier.weight(1f)) {
                     Text("Attach receipt", fontWeight = FontWeight.Medium, fontSize = 14.sp)
                     Text(
-                        if (receiptUri != null) "1 photo attached" else "Tap to add a photo from your gallery",
+                        if (receiptUri != null || receiptStoragePath != null) "1 photo attached" else "Choose an image smaller than 10 MB",
                         fontSize = 12.sp,
                         color = MaterialTheme.colorScheme.onSurface.copy(alpha = 0.55f)
                     )
                 }
-                if (receiptUri != null) {
-                    IconButton(onClick = { receiptUri = null }) {
+                if (receiptUri != null || receiptStoragePath != null) {
+                    IconButton(enabled = !receiptLoading, onClick = {
+                        receiptScope.launch {
+                            receiptLoading = true
+                            try {
+                                val uri = vm.receiptUri(receiptUri, receiptStoragePath)
+                                context.startActivity(Intent(Intent.ACTION_VIEW).apply {
+                                    setDataAndType(uri, "image/*")
+                                    addFlags(Intent.FLAG_GRANT_READ_URI_PERMISSION)
+                                })
+                            } catch (e: CancellationException) {
+                                throw e
+                            } catch (e: Exception) {
+                                Toast.makeText(context, "Couldn't open receipt. Check your connection and try again.", Toast.LENGTH_LONG).show()
+                            } finally { receiptLoading = false }
+                        }
+                    }) { Icon(Icons.Default.Visibility, "View receipt") }
+                    IconButton(onClick = { receiptUri = null; receiptStoragePath = null }) {
                         Icon(Icons.Default.Close, "Remove attached receipt", tint = MaterialTheme.colorScheme.onSurface.copy(alpha = 0.5f))
                     }
                 }
@@ -431,6 +470,9 @@ fun AddTransactionScreen(nav: NavController, vm: AppViewModel, editId: Int? = nu
                             recurringMonth = if (isRecurring) recurringMonth else 0,
                             recurringYear = if (isRecurring) recurringYear else 0,
                             receiptUri = receiptUri,
+                            receiptStoragePath = receiptStoragePath,
+                            isAutoGenerated = existing?.isAutoGenerated ?: false,
+                            recurringSourceId = existing?.recurringSourceId ?: 0,
                             syncId = existing?.syncId ?: java.util.UUID.randomUUID().toString(),
                             updatedAt = System.currentTimeMillis()
                         )

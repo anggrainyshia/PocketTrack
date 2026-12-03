@@ -5,7 +5,7 @@ PocketTrack is an Android application built with Kotlin and Jetpack Compose. It 
 ## Key details
 
 - Android app using Kotlin and Jetpack Compose
-- Local persistence with Room (KSP + annotation processor present)
+- Local persistence with Room and KSP
 - Navigation with Navigation Compose
 - Material 3 and Material icons
 - Minimum Android SDK: 24, Target/Compile SDK: 36
@@ -13,16 +13,18 @@ PocketTrack is an Android application built with Kotlin and Jetpack Compose. It 
 
 ## Features (high level)
 
-- Compose-based UI and navigation
-- Local database storage powered by Room
-- Modular, Gradle Kotlin DSL build files
-
-> Note: This README lists inferred capabilities from the project configuration. For feature specifics, check the app source under `app/src/main/java`.
+- Income and expense tracking with categories, monthly budgets, and savings goals
+- USD, SGD, and IDR display with exchange-rate refresh
+- Recurring expenses with missed-month catch-up and month-end handling
+- Google sign-in and per-user Firestore sync
+- Private receipt photos stored in Firebase Storage and viewable across devices
+- PIN/biometric app lock, background relocking, and PIN retry cooldowns
+- CSV export and light/dark themes
 
 ## Requirements
 
 - Android Studio (recommended: latest stable) or the Android SDK + command-line tools
-- JDK 11
+- JDK 17 or newer to run Gradle (app bytecode targets JVM 11)
 - Gradle (use the provided Gradle wrapper)
 
 ## Getting started
@@ -70,6 +72,55 @@ cd PocketTrack
 ```bash
 ./gradlew connectedAndroidTest
 ```
+
+## Firebase setup
+
+Enable Google authentication, Cloud Firestore, and Cloud Storage in your own Firebase
+project. Supply `app/google-services.json` locally or through CI. Deploy the checked-in
+rules after selecting the intended Firebase project:
+
+```bash
+firebase deploy --only firestore:rules,storage --project YOUR_PROJECT_ID
+```
+
+`firestore.rules` and `storage.rules` isolate data under each authenticated user's UID.
+Receipt uploads accept images smaller than 10 MB. The app shares authenticated Storage
+paths instead of public download links or device-local photo URIs. Enable Storage and
+meet the billing requirements displayed by the Firebase console before testing uploads.
+The repository does not deploy rules automatically.
+
+## Data behavior
+
+Recurring templates remain editable in History but do not count toward income, spending,
+or budgets. A daily WorkManager job creates due payments locally even when offline;
+foreground catch-up also runs after cloud bootstrap. Missed months are generated once,
+with the 29th–31st clamped to the last day of shorter months. Stable payment identities
+and retained deletion markers prevent duplicate charges and keep deleted payments deleted.
+Background-created records upload on the next foreground sync.
+
+Sign-out waits up to 30 seconds for server-confirmed sync before clearing account data
+and cached receipts from the device. If sync fails, local data stays available and the
+app asks you to retry. Remote updates use client timestamps for last-write-wins conflict
+resolution; clocks should be set correctly across devices.
+
+App Lock reappears when the app returns from the background. Five incorrect PINs cause
+a 30-second cooldown that survives app restarts. Device-bound encrypted lock preferences
+are excluded from Android backup; configure App Lock again on a restored device.
+
+## Verification
+
+```bash
+./gradlew :app:testDebugUnitTest :app:lintDebug :app:assembleDebug
+```
+
+Regression tests cover recurring catch-up, leap-year dates, duplicate prevention,
+deleted occurrences, spending totals, PIN cooldowns, sync-session cancellation, durable
+deletions, and upgrading a populated version-1 database to the current Room schema.
+Room schemas are exported into `app/schemas/` for future migration review.
+
+Before release, verify Google sign-in, two-device sync, account switching during sync,
+receipt upload/download, and biometric/background locking on actual devices against
+your configured Firebase project. These need a live account and service setup.
 
 ## Project layout
 

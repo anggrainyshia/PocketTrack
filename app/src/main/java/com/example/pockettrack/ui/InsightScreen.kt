@@ -72,7 +72,7 @@ fun InsightScreen(vm: AppViewModel) {
     var selectedMonth by remember { mutableStateOf(today) }
     val canGoNext = selectedMonth < today
 
-    val monthTx      = allTx.filter { it.date.startsWith(selectedMonth) }
+    val monthTx      = allTx.filter { !it.isRecurring && it.date.startsWith(selectedMonth) }
     val monthlyData  = vm.monthlyTotals(allTx, currency)
     val spending     = vm.spendingByCategory(monthTx, currency)
     val totalExp     = vm.totalInCurrency(monthTx, "Expense", currency)

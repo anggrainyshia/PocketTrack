@@ -1,7 +1,10 @@
 package com.example.pockettrack.ui
 
+import kotlinx.coroutines.delay
 import androidx.biometric.BiometricManager
 import androidx.biometric.BiometricPrompt
+import android.content.Context
+import android.content.ContextWrapper
 import androidx.compose.foundation.background
 import androidx.compose.foundation.clickable
 import androidx.compose.foundation.layout.*
@@ -49,6 +52,13 @@ fun AppLockScreen(
     var pin           by remember { mutableStateOf("") }
     var firstPin      by remember { mutableStateOf("") }
     var error         by remember { mutableStateOf("") }
+    var retrySeconds by remember { mutableLongStateOf(vm.pinRetrySeconds()) }
+    LaunchedEffect(mode) {
+        while (mode == LockMode.VERIFY) {
+            retrySeconds = vm.pinRetrySeconds()
+            delay(500)
+        }
+    }
 
     fun reset() { pin = "" }
 
@@ -58,6 +68,7 @@ fun AppLockScreen(
                 if (vm.verifyPin(pin)) {
                     onUnlocked()
                 } else {
+                    retrySeconds = vm.pinRetrySeconds()
                     error = "Incorrect PIN"
                     reset()
                 }
@@ -82,7 +93,7 @@ fun AppLockScreen(
     }
 
     fun onDigit(d: String) {
-        if (pin.length < PIN_LENGTH) {
+        if ((mode == LockMode.SETUP || vm.pinRetrySeconds() == 0L) && pin.length < PIN_LENGTH) {
             error = ""
             pin += d
             if (pin.length == PIN_LENGTH) submit()
@@ -137,7 +148,9 @@ fun AppLockScreen(
                 }
             }
             Spacer(Modifier.height(8.dp))
-            if (error.isNotEmpty()) {
+            if (retrySeconds > 0 && mode == LockMode.VERIFY) {
+                Text("Too many attempts. Try again in ${retrySeconds}s", color = Color(0xFFFF8080), fontSize = 12.sp)
+            } else if (error.isNotEmpty()) {
                 Text(error, color = Color(0xFFFF8080), fontSize = 12.sp)
             }
             Spacer(Modifier.height(24.dp))
@@ -202,7 +215,7 @@ private fun Modifier.clickableNoRipple(onClick: () -> Unit): Modifier =
     this.clickable(onClick = onClick)
 
 private fun tryBiometric(context: android.content.Context, onSuccess: () -> Unit) {
-    val activity = context as? FragmentActivity ?: return
+    val activity = context.fragmentActivity() ?: return
     val manager = BiometricManager.from(context)
     val canAuth = manager.canAuthenticate(BiometricManager.Authenticators.BIOMETRIC_WEAK)
     if (canAuth != BiometricManager.BIOMETRIC_SUCCESS) return
@@ -222,6 +235,12 @@ private fun tryBiometric(context: android.content.Context, onSuccess: () -> Unit
         .setNegativeButtonText("Use PIN instead")
         .build()
     prompt.authenticate(info)
+}
+
+private tailrec fun Context.fragmentActivity(): FragmentActivity? = when (this) {
+    is FragmentActivity -> this
+    is ContextWrapper -> baseContext.fragmentActivity()
+    else -> null
 }
 
 @Composable

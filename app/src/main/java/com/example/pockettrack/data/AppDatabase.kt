@@ -9,14 +9,15 @@ import kotlinx.coroutines.Dispatchers
 import kotlinx.coroutines.launch
 
 @Database(
-    entities = [Transaction::class, Category::class, Budget::class, SavingsGoal::class],
-    version = 4
+    entities = [Transaction::class, Category::class, Budget::class, SavingsGoal::class, PendingDelete::class],
+    version = 5
 )
 abstract class AppDatabase : RoomDatabase() {
     abstract fun transactionDao(): TransactionDao
     abstract fun categoryDao(): CategoryDao
     abstract fun budgetDao(): BudgetDao
     abstract fun savingsGoalDao(): SavingsGoalDao
+    abstract fun pendingDeleteDao(): PendingDeleteDao
 
     companion object {
         @Volatile private var INSTANCE: AppDatabase? = null
@@ -80,10 +81,17 @@ abstract class AppDatabase : RoomDatabase() {
             }
         }
 
+        val MIGRATION_4_5 = object : Migration(4, 5) {
+            override fun migrate(db: SupportSQLiteDatabase) {
+                db.execSQL("ALTER TABLE transactions ADD COLUMN receiptStoragePath TEXT")
+                db.execSQL("CREATE TABLE IF NOT EXISTS pending_deletes (`collection` TEXT NOT NULL, syncId TEXT NOT NULL, updatedAt INTEGER NOT NULL, acknowledged INTEGER NOT NULL, PRIMARY KEY (`collection`, syncId))")
+            }
+        }
+
         fun getDatabase(context: Context): AppDatabase =
             INSTANCE ?: synchronized(this) {
                 Room.databaseBuilder(context.applicationContext, AppDatabase::class.java, "pockettrack_v2")
-                    .addMigrations(MIGRATION_1_2, MIGRATION_2_3, MIGRATION_3_4)
+                    .addMigrations(MIGRATION_1_2, MIGRATION_2_3, MIGRATION_3_4, MIGRATION_4_5)
                     .addCallback(object : Callback() {
                         override fun onCreate(db: SupportSQLiteDatabase) {
                             super.onCreate(db)
