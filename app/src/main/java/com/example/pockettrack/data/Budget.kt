@@ -9,5 +9,9 @@ data class Budget(
     val categoryId: Int,
     val limitAmount: Double,
     val currency: String,
-    val month: String           // "yyyy-MM"
+    val month: String,          // "yyyy-MM"
+
+    // ── Cloud sync fields ────────────────────────────────────────────────
+    val syncId: String = java.util.UUID.randomUUID().toString(),
+    val updatedAt: Long = System.currentTimeMillis()
 )

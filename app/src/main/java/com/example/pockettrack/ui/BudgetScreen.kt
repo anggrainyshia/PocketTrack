@@ -393,10 +393,10 @@ private fun AdvancedBudgetCard(
                     }
                 }
                 IconButton(onClick = onEdit, modifier = Modifier.size(32.dp)) {
-                    Icon(Icons.Default.Edit, null, tint = Color.Gray, modifier = Modifier.size(16.dp))
+                    Icon(Icons.Default.Edit, "Edit budget", tint = Color.Gray, modifier = Modifier.size(16.dp))
                 }
                 IconButton(onClick = onDelete, modifier = Modifier.size(32.dp)) {
-                    Icon(Icons.Default.Delete, null, tint = Color.Gray, modifier = Modifier.size(16.dp))
+                    Icon(Icons.Default.Delete, "Delete budget", tint = Color.Gray, modifier = Modifier.size(16.dp))
                 }
             }
         }
@@ -537,7 +537,9 @@ fun BudgetDialog(
                             categoryId  = selCatId,
                             limitAmount = limit,
                             currency    = currency,
-                            month       = month
+                            month       = month,
+                            syncId      = existing?.syncId ?: java.util.UUID.randomUUID().toString(),
+                            updatedAt   = System.currentTimeMillis()
                         )
                     )
                 }

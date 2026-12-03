@@ -65,6 +65,9 @@ fun AppNavigation(vm: AppViewModel) {
             composable("home")         { HomeScreen(nav, vm) }
             composable("transactions") { TransactionScreen(nav, vm) }
             composable("add")          { AddTransactionScreen(nav, vm) }
+            composable("add/{type}") { back ->
+                AddTransactionScreen(nav, vm, presetType = back.arguments?.getString("type"))
+            }
             composable("edit/{id}") { back ->
                 val id = back.arguments?.getString("id")?.toIntOrNull()
                 AddTransactionScreen(nav, vm, editId = id)
@@ -73,6 +76,8 @@ fun AppNavigation(vm: AppViewModel) {
             composable("insights")     { InsightScreen(vm) }
             composable("categories")   { CategoryScreen(nav, vm) }
             composable("settings")     { SettingsScreen(nav, vm) }
+            composable("goals")        { GoalsScreen(nav, vm) }
+            composable("notifications"){ NotificationsScreen(nav, vm) }
         }
     }
 }

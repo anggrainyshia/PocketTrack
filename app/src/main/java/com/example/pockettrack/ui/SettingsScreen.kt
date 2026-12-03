@@ -1,5 +1,7 @@
 package com.example.pockettrack.ui
 
+import androidx.activity.compose.rememberLauncherForActivityResult
+import androidx.activity.result.contract.ActivityResultContracts
 import androidx.compose.foundation.clickable
 import androidx.compose.foundation.layout.*
 import androidx.compose.foundation.rememberScrollState
@@ -14,10 +16,15 @@ import androidx.compose.ui.Modifier
 import androidx.compose.ui.graphics.Color
 import androidx.compose.ui.graphics.vector.ImageVector
 import androidx.compose.ui.text.font.FontWeight
+import androidx.compose.ui.platform.LocalContext
 import androidx.compose.ui.text.style.TextOverflow
 import androidx.compose.ui.unit.dp
 import androidx.compose.ui.unit.sp
+import androidx.compose.ui.window.Dialog
 import androidx.navigation.NavController
+import com.example.pockettrack.sync.SyncStatus
+import com.example.pockettrack.ui.AppLockScreen
+import com.example.pockettrack.ui.LockMode
 import com.example.pockettrack.viewmodel.AppViewModel
 import com.example.pockettrack.viewmodel.CurrencyManager
 
@@ -29,6 +36,46 @@ fun SettingsScreen(nav: NavController, vm: AppViewModel) {
     val exchangeRates = vm.exchangeRates.observeAsState().value
     val rateInfo = exchangeRates?.info
     var currencyExpanded by remember { mutableStateOf(false) }
+
+    val lockEnabled       = vm.lockEnabled.observeAsState(false).value
+    val biometricEnabled  = vm.biometricEnabled.observeAsState(false).value
+    var showPinSetup      by remember { mutableStateOf(false) }
+    var showDisableConfirm by remember { mutableStateOf(false) }
+
+    val context     = LocalContext.current
+    val authUser    = vm.authUser.observeAsState(null).value
+    val syncStatus  = vm.syncStatus.observeAsState(SyncStatus.IDLE).value
+    val authError   = vm.authError.observeAsState(null).value
+
+    val exportLauncher = rememberLauncherForActivityResult(
+        ActivityResultContracts.CreateDocument("text/csv")
+    ) { uri -> uri?.let { vm.exportTransactionsToCsv(it) } }
+
+    if (showPinSetup) {
+        Dialog(onDismissRequest = { showPinSetup = false }) {
+            Surface(shape = MaterialTheme.shapes.large) {
+                Box(Modifier.height(480.dp).width(320.dp)) {
+                    AppLockScreen(
+                        vm = vm,
+                        mode = LockMode.SETUP,
+                        onPinSet = { pin -> vm.setPin(pin); showPinSetup = false },
+                        onCancel = { showPinSetup = false }
+                    )
+                }
+            }
+        }
+    }
+
+    if (showDisableConfirm) {
+        ConfirmDialog(
+            title = "Turn Off App Lock",
+            message = { Text("Your PIN will be removed and PocketTrack will open without a lock screen.") },
+            confirmLabel = "Turn Off",
+            isDestructive = true,
+            onConfirm = { vm.disableLock() },
+            onDismiss = { showDisableConfirm = false }
+        )
+    }
 
     Column(Modifier.fillMaxSize()) {
         TopAppBar(title = { Text("Settings") })
@@ -168,6 +215,141 @@ fun SettingsScreen(nav: NavController, vm: AppViewModel) {
 
             Spacer(Modifier.height(8.dp))
 
+            // ── Cloud Sync section ──
+            Text(
+                "Cloud Sync",
+                fontWeight = FontWeight.SemiBold,
+                fontSize = 13.sp,
+                color = MaterialTheme.colorScheme.onSurface.copy(alpha = 0.6f),
+                modifier = Modifier.padding(start = 4.dp, bottom = 2.dp)
+            )
+
+            Card(Modifier.fillMaxWidth()) {
+                if (authUser == null) {
+                    Column(Modifier.padding(16.dp)) {
+                        Row(verticalAlignment = Alignment.CenterVertically) {
+                            Icon(Icons.Default.CloudOff, null, tint = MaterialTheme.colorScheme.primary)
+                            Spacer(Modifier.width(12.dp))
+                            Column(Modifier.weight(1f)) {
+                                Text("Not signed in", fontWeight = FontWeight.Medium)
+                                Text(
+                                    "Sign in to back up and sync across devices",
+                                    fontSize = 13.sp,
+                                    color = MaterialTheme.colorScheme.onSurface.copy(alpha = 0.6f)
+                                )
+                            }
+                        }
+                        Spacer(Modifier.height(12.dp))
+                        Button(
+                            onClick = { vm.signInWithGoogle(context) },
+                            modifier = Modifier.fillMaxWidth()
+                        ) { Text("Sign in with Google") }
+                        if (!authError.isNullOrEmpty()) {
+                            Spacer(Modifier.height(8.dp))
+                            Text(authError, color = MaterialTheme.colorScheme.error, fontSize = 12.sp)
+                        }
+                    }
+                } else {
+                    Column {
+                        Row(
+                            Modifier.fillMaxWidth().padding(horizontal = 16.dp, vertical = 12.dp),
+                            verticalAlignment = Alignment.CenterVertically
+                        ) {
+                            Icon(
+                                if (syncStatus == SyncStatus.SYNCING) Icons.Default.CloudSync else Icons.Default.CloudDone,
+                                null, tint = MaterialTheme.colorScheme.primary
+                            )
+                            Spacer(Modifier.width(12.dp))
+                            Column(Modifier.weight(1f)) {
+                                Text(authUser.email ?: authUser.displayName ?: "Signed in", fontWeight = FontWeight.Medium)
+                                Text(
+                                    when (syncStatus) {
+                                        SyncStatus.SYNCING -> "Syncing…"
+                                        SyncStatus.OFFLINE -> "Offline — will sync when connected"
+                                        SyncStatus.ERROR   -> "Sync error"
+                                        SyncStatus.IDLE    -> "Synced"
+                                    },
+                                    fontSize = 13.sp,
+                                    color = MaterialTheme.colorScheme.onSurface.copy(alpha = 0.6f)
+                                )
+                            }
+                        }
+                        HorizontalDivider(color = MaterialTheme.colorScheme.outline.copy(alpha = 0.2f))
+                        SettingsRow(
+                            icon     = Icons.Default.Logout,
+                            title    = "Sign out",
+                            subtitle = "Local data stays on this device",
+                            onClick  = { vm.signOut() }
+                        )
+                    }
+                }
+            }
+
+            Spacer(Modifier.height(8.dp))
+
+            // ── Security & data section ──
+            Text(
+                "Security & data",
+                fontWeight = FontWeight.SemiBold,
+                fontSize = 13.sp,
+                color = MaterialTheme.colorScheme.onSurface.copy(alpha = 0.6f),
+                modifier = Modifier.padding(start = 4.dp, bottom = 2.dp)
+            )
+
+            Card(Modifier.fillMaxWidth()) {
+                Column {
+                    Row(
+                        Modifier.fillMaxWidth().padding(horizontal = 16.dp, vertical = 12.dp),
+                        verticalAlignment = Alignment.CenterVertically
+                    ) {
+                        Icon(Icons.Default.Lock, null, tint = MaterialTheme.colorScheme.primary)
+                        Spacer(Modifier.width(12.dp))
+                        Column(Modifier.weight(1f)) {
+                            Text("App Lock", fontWeight = FontWeight.Medium)
+                            Text(
+                                if (lockEnabled) "PIN required to open PocketTrack" else "Off",
+                                fontSize = 13.sp,
+                                color = MaterialTheme.colorScheme.onSurface.copy(alpha = 0.6f)
+                            )
+                        }
+                        Switch(
+                            checked = lockEnabled,
+                            onCheckedChange = { enable ->
+                                if (enable) showPinSetup = true else showDisableConfirm = true
+                            }
+                        )
+                    }
+                    if (lockEnabled) {
+                        HorizontalDivider(color = MaterialTheme.colorScheme.outline.copy(alpha = 0.2f))
+                        Row(
+                            Modifier.fillMaxWidth().padding(horizontal = 16.dp, vertical = 12.dp),
+                            verticalAlignment = Alignment.CenterVertically
+                        ) {
+                            Icon(Icons.Default.Fingerprint, null, tint = MaterialTheme.colorScheme.primary)
+                            Spacer(Modifier.width(12.dp))
+                            Column(Modifier.weight(1f)) {
+                                Text("Use fingerprint", fontWeight = FontWeight.Medium)
+                                Text(
+                                    "Unlock with biometrics, PIN as fallback",
+                                    fontSize = 13.sp,
+                                    color = MaterialTheme.colorScheme.onSurface.copy(alpha = 0.6f)
+                                )
+                            }
+                            Switch(checked = biometricEnabled, onCheckedChange = { vm.setBiometricEnabled(it) })
+                        }
+                    }
+                    HorizontalDivider(color = MaterialTheme.colorScheme.outline.copy(alpha = 0.2f))
+                    SettingsRow(
+                        icon     = Icons.Default.FileDownload,
+                        title    = "Export & Backup",
+                        subtitle = "Save all transactions as a CSV file",
+                        onClick  = { exportLauncher.launch("pockettrack_export.csv") }
+                    )
+                }
+            }
+
+            Spacer(Modifier.height(8.dp))
+
             // ── Manage section ──
             Text(
                 "Manage",
@@ -184,6 +366,13 @@ fun SettingsScreen(nav: NavController, vm: AppViewModel) {
                         title    = "Categories",
                         subtitle = "Add, edit or delete categories",
                         onClick  = { nav.navigate("categories") }
+                    )
+                    HorizontalDivider(color = MaterialTheme.colorScheme.outline.copy(alpha = 0.2f))
+                    SettingsRow(
+                        icon     = Icons.Default.Savings,
+                        title    = "Savings Goals",
+                        subtitle = "Track progress toward your targets",
+                        onClick  = { nav.navigate("goals") }
                     )
                     HorizontalDivider(color = MaterialTheme.colorScheme.outline.copy(alpha = 0.2f))
                     SettingsRow(

@@ -6,6 +6,7 @@ plugins {
     alias(libs.plugins.kotlin.android)
     alias(libs.plugins.kotlin.compose)
     id("com.google.devtools.ksp")
+    alias(libs.plugins.google.services)
 }
 
 android {
@@ -106,4 +107,19 @@ dependencies {
 
     // DataStore for persistent preferences
     implementation("androidx.datastore:datastore-preferences:1.1.1")
+
+    // App Lock: biometric prompt + encrypted PIN storage
+    implementation("androidx.biometric:biometric:1.1.0")
+    implementation("androidx.security:security-crypto:1.1.0-alpha06")
+    // BiometricPrompt needs a FragmentActivity host
+    implementation("androidx.fragment:fragment-ktx:1.8.5")
+
+    // Cloud Sync: Firebase Auth (Google Sign-In) + Firestore
+    implementation(platform("com.google.firebase:firebase-bom:33.7.0"))
+    implementation("com.google.firebase:firebase-auth-ktx")
+    implementation("com.google.firebase:firebase-firestore-ktx")
+    implementation("androidx.credentials:credentials:1.3.0")
+    implementation("androidx.credentials:credentials-play-services-auth:1.3.0")
+    implementation("com.google.android.libraries.identity.googleid:googleid:1.1.1")
+    implementation("org.jetbrains.kotlinx:kotlinx-coroutines-play-services:1.9.0")
 }

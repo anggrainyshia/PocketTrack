@@ -26,6 +26,12 @@ interface TransactionDao {
     @Query("SELECT * FROM transactions WHERE type = :type ORDER BY date DESC")
     fun getByType(type: String): LiveData<List<Transaction>>
 
+    @Query("SELECT * FROM transactions WHERE syncId = :syncId LIMIT 1")
+    suspend fun getBySyncId(syncId: String): Transaction?
+
+    @Query("SELECT * FROM transactions WHERE id = :id LIMIT 1")
+    suspend fun getById(id: Int): Transaction?
+
     @Insert(onConflict = OnConflictStrategy.REPLACE)
     suspend fun insert(t: Transaction)
 
@@ -34,4 +40,7 @@ interface TransactionDao {
 
     @Delete
     suspend fun delete(t: Transaction)
+
+    @Query("DELETE FROM transactions")
+    suspend fun clearAll()
 }

@@ -1,13 +1,20 @@
 package com.example.pockettrack.viewmodel
 
 import android.app.Application
+import android.content.Context
+import android.net.Uri
 import androidx.lifecycle.*
+import com.example.pockettrack.auth.AuthRepository
 import com.example.pockettrack.data.*
 import com.example.pockettrack.repository.AppRepository
+import com.example.pockettrack.repository.LockRepository
 import com.example.pockettrack.repository.PreferencesRepository
+import com.example.pockettrack.sync.SyncStatus
+import com.google.firebase.auth.FirebaseUser
 import kotlinx.coroutines.Dispatchers
+import kotlinx.coroutines.flow.first
 import kotlinx.coroutines.launch
-import org.json.JSONObject
+import org.json.JSONArray
 import java.net.URL
 import java.time.LocalDate
 import javax.net.ssl.HttpsURLConnection
@@ -53,6 +60,8 @@ object CurrencyManager {
 class AppViewModel(app: Application) : AndroidViewModel(app) {
     private val repo  = AppRepository(app)
     private val prefs = PreferencesRepository(app)
+    private val lockRepo = LockRepository(app)
+    private val authRepo = AuthRepository(app)
 
     // ── Theme mode: persisted via DataStore ───────────────────────────────
     private val _themeMode = MutableLiveData("System")
@@ -117,7 +126,175 @@ class AppViewModel(app: Application) : AndroidViewModel(app) {
     fun copyBudgetsFromMonth(fromMonth: String, toMonth: String) {
         viewModelScope.launch {
             repo.getBudgetsByMonthSync(fromMonth).forEach { b ->
-                repo.insertBudget(b.copy(id = 0, month = toMonth))
+                repo.insertBudget(
+                    b.copy(
+                        id = 0, month = toMonth,
+                        syncId = java.util.UUID.randomUUID().toString(),
+                        updatedAt = System.currentTimeMillis()
+                    )
+                )
+            }
+        }
+    }
+
+    // ── Savings goals ─────────────────────────────────────────────────────
+    val allGoals = repo.allGoals
+    fun addGoal(g: SavingsGoal)    = viewModelScope.launch { repo.insertGoal(g) }
+    fun updateGoal(g: SavingsGoal) = viewModelScope.launch { repo.updateGoal(g) }
+    fun deleteGoal(g: SavingsGoal) = viewModelScope.launch { repo.deleteGoal(g) }
+    fun addToGoal(g: SavingsGoal, amount: Double) =
+        viewModelScope.launch {
+            repo.updateGoal(g.copy(savedAmount = g.savedAmount + amount, updatedAt = System.currentTimeMillis()))
+        }
+
+    // ── Home scope: Year → Month(nullable) selector ─────────────────────────
+    private val _selectedYear = MutableLiveData(LocalDate.now().year)
+    val selectedYear: LiveData<Int> = _selectedYear
+
+    private val _selectedMonth = MutableLiveData<Int?>(null) // null = Overview
+    val selectedMonth: LiveData<Int?> = _selectedMonth
+
+    fun setYear(year: Int) {
+        _selectedYear.value = year
+        _selectedMonth.value = null // changing year always resets scope to Overview
+    }
+
+    fun setMonth(month: Int?) {
+        _selectedMonth.value = month
+    }
+
+    private fun monthKey(year: Int, month: Int) = "$year-${month.toString().padStart(2, '0')}"
+
+    /** Income for the active scope: all-time when month is null, that month otherwise. */
+    fun scopedIncome(allTx: List<Transaction>, year: Int, month: Int?, currency: String): Double =
+        if (month == null) totalInCurrency(allTx, "Income", currency)
+        else totalInCurrency(allTx.filter { it.date.startsWith(monthKey(year, month)) }, "Income", currency)
+
+    fun scopedExpense(allTx: List<Transaction>, year: Int, month: Int?, currency: String): Double =
+        if (month == null) totalInCurrency(allTx, "Expense", currency)
+        else totalInCurrency(allTx.filter { it.date.startsWith(monthKey(year, month)) }, "Expense", currency)
+
+    /** Balance-at-scope-end: all-time balance for Overview, cumulative balance through the
+     *  end of the selected month otherwise (not just that month's net). */
+    fun scopedBalance(allTx: List<Transaction>, year: Int, month: Int?, currency: String): Double =
+        if (month == null) balanceInCurrency(allTx, currency)
+        else balanceInCurrency(allTx.filter { it.date <= "${monthKey(year, month)}-31" }, currency)
+
+    /** Saving = Income − Expense for the active scope; always derived, never stored. */
+    fun scopedSaving(allTx: List<Transaction>, year: Int, month: Int?, currency: String): Double =
+        scopedIncome(allTx, year, month, currency) - scopedExpense(allTx, year, month, currency)
+
+    // ── App Lock ──────────────────────────────────────────────────────────
+    private val _lockEnabled = MutableLiveData(lockRepo.isLockEnabled())
+    val lockEnabled: LiveData<Boolean> = _lockEnabled
+
+    private val _biometricEnabled = MutableLiveData(lockRepo.isBiometricEnabled())
+    val biometricEnabled: LiveData<Boolean> = _biometricEnabled
+
+    // In-memory only: resets to locked on process death, so the lock re-triggers on cold start.
+    private val _unlocked = MutableLiveData(!lockRepo.isLockEnabled())
+    val unlocked: LiveData<Boolean> = _unlocked
+
+    val hasPin: Boolean get() = lockRepo.isPinSet()
+
+    fun setPin(pin: String) {
+        lockRepo.setPin(pin)
+        lockRepo.setLockEnabled(true)
+        _lockEnabled.value = true
+    }
+
+    fun disableLock() {
+        lockRepo.clearPin()
+        lockRepo.setLockEnabled(false)
+        _lockEnabled.value = false
+        _unlocked.value = true
+    }
+
+    fun setBiometricEnabled(enabled: Boolean) {
+        lockRepo.setBiometricEnabled(enabled)
+        _biometricEnabled.value = enabled
+    }
+
+    fun verifyPin(pin: String): Boolean = lockRepo.verifyPin(pin)
+
+    fun unlock() { _unlocked.value = true }
+
+    // ── Cloud Sync (Firebase Auth + Firestore) ──────────────────────────────
+    private val _authUser = MutableLiveData<FirebaseUser?>(authRepo.currentUserOrNull())
+    val authUser: LiveData<FirebaseUser?> = _authUser
+
+    private val _syncStatus = MutableLiveData(SyncStatus.IDLE)
+    val syncStatus: LiveData<SyncStatus> = _syncStatus
+
+    private val _authError = MutableLiveData<String?>(null)
+    val authError: LiveData<String?> = _authError
+
+    /** [activityContext] must be an Activity context — required by Credential Manager's UI. */
+    fun signInWithGoogle(activityContext: Context) {
+        viewModelScope.launch {
+            authRepo.signInWithGoogle(activityContext)
+                .onSuccess { _authError.value = null }
+                .onFailure { _authError.value = it.message ?: "Sign-in failed" }
+        }
+    }
+
+    /**
+     * Stops syncing and wipes local data *before* Firebase actually signs out, so there's
+     * no window where a stale sync could push this account's data anywhere, and no local
+     * data left behind for a different account to inherit if someone else signs in next
+     * on this device (see the Cloud Sync security review — local Room was previously
+     * shared across accounts with no isolation).
+     */
+    fun signOut() {
+        viewModelScope.launch {
+            repo.syncManager.stop()
+            repo.clearAllLocalData()
+            prefs.setLastSyncedUid(null)
+            authRepo.signOut()
+        }
+    }
+
+    init {
+        viewModelScope.launch {
+            authRepo.currentUser.collect { user ->
+                _authUser.postValue(user)
+                if (user != null) {
+                    val lastUid = prefs.lastSyncedUidFlow.first()
+                    if (lastUid != null && lastUid != user.uid) {
+                        // A different account just signed in on this device — clear the
+                        // previous account's local data first so it can't get swept up
+                        // and pushed into the new account's Firestore. Don't reseed
+                        // defaults here — syncManager.start() below pulls whatever this
+                        // account already has, and only seeds if it's genuinely new.
+                        repo.clearAllLocalData(reseedDefaults = false)
+                    }
+                    prefs.setLastSyncedUid(user.uid)
+                    repo.syncManager.start(user.uid)
+                    viewModelScope.launch { repo.syncManager.status.collect { _syncStatus.postValue(it) } }
+                } else {
+                    repo.syncManager.stop()
+                    _syncStatus.postValue(SyncStatus.IDLE)
+                }
+            }
+        }
+    }
+
+    // ── Export & backup ──────────────────────────────────────────────────
+    fun exportTransactionsToCsv(uri: Uri) {
+        viewModelScope.launch(Dispatchers.IO) {
+            val txs  = repo.getAllSync()
+            val cats = repo.allCategories.value ?: emptyList()
+            runCatching {
+                getApplication<Application>().contentResolver.openOutputStream(uri)?.use { out ->
+                    out.bufferedWriter().use { w ->
+                        w.write("Date,Title,Type,Category,Amount,Currency,Note\n")
+                        txs.forEach { t ->
+                            val catName = cats.find { it.id == t.categoryId }?.name ?: ""
+                            val note = t.note.replace(",", ";").replace("\n", " ")
+                            w.write("${t.date},${t.title.replace(",", ";")},${t.type},$catName,${t.amount},${t.currency},$note\n")
+                        }
+                    }
+                }
             }
         }
     }
@@ -145,13 +322,18 @@ class AppViewModel(app: Application) : AndroidViewModel(app) {
                 }
                 val response = connection.inputStream.bufferedReader().use { it.readText() }
 
-                // API returns a JSON object, not an array
-                val payload  = JSONObject(response)
-                val ratesObj = payload.getJSONObject("rates")
-                val updatedOn = runCatching { payload.getString("date") }.getOrDefault("")
-
+                // /v2/rates returns a JSON ARRAY of {date, base, quote, rate} objects —
+                // one entry per requested quote currency — not a single object with a
+                // "rates" map (that's the older v1-style shape this was originally,
+                // incorrectly, written against).
+                val ratesArray = JSONArray(response)
                 val latestRates = mutableMapOf<String, Double>()
-                ratesObj.keys().forEach { key -> latestRates[key] = ratesObj.getDouble(key) }
+                var updatedOn = ""
+                for (i in 0 until ratesArray.length()) {
+                    val entry = ratesArray.getJSONObject(i)
+                    latestRates[entry.getString("quote")] = entry.getDouble("rate")
+                    updatedOn = entry.optString("date", updatedOn)
+                }
 
                 CurrencyManager.updateUsdPerCurrency(
                     latestRates.mapValues { (_, rate) -> 1.0 / rate } + ("USD" to 1.0)
@@ -200,7 +382,11 @@ class AppViewModel(app: Application) : AndroidViewModel(app) {
                         isRecurring = false, isAutoGenerated = true,
                         recurringSourceId = template.id,
                         note = if (template.note.isBlank()) "Auto-deducted recurring expense"
-                               else "${template.note} (auto)"
+                               else "${template.note} (auto)",
+                        // A new row needs its own sync identity — .copy() would otherwise
+                        // clone the recurring template's syncId, colliding in Firestore.
+                        syncId = java.util.UUID.randomUUID().toString(),
+                        updatedAt = System.currentTimeMillis()
                     )
                 )
             }

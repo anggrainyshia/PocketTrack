@@ -193,16 +193,16 @@ fun CategoryCard(
                 IconButton(onClick = onAddSub, modifier = Modifier.size(36.dp)) {
                     Icon(
                         Icons.Default.AddCircleOutline,
-                        "Add sub-category",
+                        "Add sub-category to ${category.name}",
                         tint = iconColor,
                         modifier = Modifier.size(20.dp)
                     )
                 }
                 IconButton(onClick = { onEdit(category) }, modifier = Modifier.size(36.dp)) {
-                    Icon(Icons.Default.Edit, "Edit", tint = MaterialTheme.colorScheme.onSurface.copy(alpha = 0.5f), modifier = Modifier.size(18.dp))
+                    Icon(Icons.Default.Edit, "Edit ${category.name}", tint = MaterialTheme.colorScheme.onSurface.copy(alpha = 0.5f), modifier = Modifier.size(18.dp))
                 }
                 IconButton(onClick = { onDelete(category) }, modifier = Modifier.size(36.dp)) {
-                    Icon(Icons.Default.Delete, "Delete", tint = MaterialTheme.colorScheme.onSurface.copy(alpha = 0.5f), modifier = Modifier.size(18.dp))
+                    Icon(Icons.Default.Delete, "Delete ${category.name}", tint = MaterialTheme.colorScheme.onSurface.copy(alpha = 0.5f), modifier = Modifier.size(18.dp))
                 }
             }
 
@@ -418,12 +418,14 @@ fun CategoryDialog(
                 if (name.isBlank()) { nameError = true; return@Button }
                 onSave(
                     Category(
-                        id       = existing?.id ?: 0,
-                        name     = name.trim(),
-                        icon     = icon,
-                        color    = color,
-                        type     = type,
-                        parentId = parentId
+                        id        = existing?.id ?: 0,
+                        name      = name.trim(),
+                        icon      = icon,
+                        color     = color,
+                        type      = type,
+                        parentId  = parentId,
+                        syncId    = existing?.syncId ?: java.util.UUID.randomUUID().toString(),
+                        updatedAt = System.currentTimeMillis()
                     )
                 )
             }) { Text(if (isEditing) "Update" else "Add") }

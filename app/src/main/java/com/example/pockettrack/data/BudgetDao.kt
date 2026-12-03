@@ -14,6 +14,12 @@ interface BudgetDao {
     @Query("SELECT * FROM budgets")
     fun getAll(): LiveData<List<Budget>>
 
+    @Query("SELECT * FROM budgets")
+    suspend fun getAllSync(): List<Budget>
+
+    @Query("SELECT * FROM budgets WHERE syncId = :syncId LIMIT 1")
+    suspend fun getBySyncId(syncId: String): Budget?
+
     @Insert(onConflict = OnConflictStrategy.REPLACE)
     suspend fun insert(b: Budget)
 
@@ -22,4 +28,7 @@ interface BudgetDao {
 
     @Delete
     suspend fun delete(b: Budget)
+
+    @Query("DELETE FROM budgets")
+    suspend fun clearAll()
 }

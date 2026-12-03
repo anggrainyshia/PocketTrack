@@ -7,6 +7,8 @@ import androidx.compose.foundation.text.KeyboardOptions
 import androidx.compose.foundation.verticalScroll
 import androidx.compose.material.icons.Icons
 import androidx.compose.material.icons.filled.ArrowBack
+import androidx.compose.material.icons.filled.AttachFile
+import androidx.compose.material.icons.filled.Close
 import androidx.compose.material.icons.filled.DateRange
 import androidx.compose.material.icons.filled.Repeat
 import androidx.compose.material3.*
@@ -14,10 +16,13 @@ import androidx.compose.runtime.*
 import androidx.compose.runtime.livedata.observeAsState
 import androidx.compose.ui.Alignment
 import androidx.compose.ui.Modifier
+import androidx.compose.ui.platform.LocalContext
 import androidx.compose.ui.text.font.FontWeight
 import androidx.compose.ui.text.input.KeyboardType
 import androidx.compose.ui.unit.dp
 import androidx.compose.ui.unit.sp
+import androidx.activity.compose.rememberLauncherForActivityResult
+import androidx.activity.result.contract.ActivityResultContracts
 import androidx.navigation.NavController
 import com.example.pockettrack.data.Transaction
 import com.example.pockettrack.viewmodel.AppViewModel
@@ -26,18 +31,33 @@ import java.time.LocalDate
 
 @OptIn(ExperimentalMaterial3Api::class, ExperimentalLayoutApi::class)
 @Composable
-fun AddTransactionScreen(nav: NavController, vm: AppViewModel, editId: Int? = null) {
+fun AddTransactionScreen(nav: NavController, vm: AppViewModel, editId: Int? = null, presetType: String? = null) {
     val categories  = vm.allCategories.observeAsState(emptyList()).value
     val allTx       = vm.allTransactions.observeAsState(emptyList()).value
     val existing    = allTx.find { it.id == editId }
+    val context     = LocalContext.current
 
     var title       by remember { mutableStateOf(existing?.title ?: "") }
     var amount      by remember { mutableStateOf(existing?.amount?.toString() ?: "") }
-    var type        by remember { mutableStateOf(existing?.type ?: "Expense") }
+    var type        by remember { mutableStateOf(existing?.type ?: presetType ?: "Expense") }
     var currency    by remember { mutableStateOf(existing?.currency ?: vm.currency.value ?: "IDR") }
     var note        by remember { mutableStateOf(existing?.note ?: "") }
     var date        by remember { mutableStateOf(existing?.date ?: LocalDate.now().toString()) }
     var selCatId    by remember { mutableIntStateOf(existing?.categoryId ?: 0) }
+    var receiptUri  by remember { mutableStateOf(existing?.receiptUri) }
+
+    val photoPicker = rememberLauncherForActivityResult(
+        ActivityResultContracts.PickVisualMedia()
+    ) { uri ->
+        if (uri != null) {
+            runCatching {
+                context.contentResolver.takePersistableUriPermission(
+                    uri, android.content.Intent.FLAG_GRANT_READ_URI_PERMISSION
+                )
+            }
+            receiptUri = uri.toString()
+        }
+    }
     var showDialog      by remember { mutableStateOf(false) }
     var showDatePicker  by remember { mutableStateOf(false) }
     var errorMsg        by remember { mutableStateOf("") }
@@ -329,6 +349,37 @@ fun AddTransactionScreen(nav: NavController, vm: AppViewModel, editId: Int? = nu
                 label = { Text("Note (optional)") }, modifier = Modifier.fillMaxWidth()
             )
 
+            // Attach receipt
+            Row(
+                Modifier
+                    .fillMaxWidth()
+                    .clickable {
+                        photoPicker.launch(
+                            androidx.activity.result.PickVisualMediaRequest(
+                                ActivityResultContracts.PickVisualMedia.ImageOnly
+                            )
+                        )
+                    }
+                    .padding(vertical = 8.dp),
+                verticalAlignment = Alignment.CenterVertically
+            ) {
+                Icon(Icons.Default.AttachFile, null, tint = MaterialTheme.colorScheme.primary)
+                Spacer(Modifier.width(10.dp))
+                Column(Modifier.weight(1f)) {
+                    Text("Attach receipt", fontWeight = FontWeight.Medium, fontSize = 14.sp)
+                    Text(
+                        if (receiptUri != null) "1 photo attached" else "Tap to add a photo from your gallery",
+                        fontSize = 12.sp,
+                        color = MaterialTheme.colorScheme.onSurface.copy(alpha = 0.55f)
+                    )
+                }
+                if (receiptUri != null) {
+                    IconButton(onClick = { receiptUri = null }) {
+                        Icon(Icons.Default.Close, "Remove attached receipt", tint = MaterialTheme.colorScheme.onSurface.copy(alpha = 0.5f))
+                    }
+                }
+            }
+
             if (errorMsg.isNotEmpty()) {
                 Text(errorMsg, color = MaterialTheme.colorScheme.error, fontSize = 13.sp)
             }
@@ -378,7 +429,10 @@ fun AddTransactionScreen(nav: NavController, vm: AppViewModel, editId: Int? = nu
                             isRecurring = isRecurring,
                             recurringDay = if (isRecurring) recurringDay else 0,
                             recurringMonth = if (isRecurring) recurringMonth else 0,
-                            recurringYear = if (isRecurring) recurringYear else 0
+                            recurringYear = if (isRecurring) recurringYear else 0,
+                            receiptUri = receiptUri,
+                            syncId = existing?.syncId ?: java.util.UUID.randomUUID().toString(),
+                            updatedAt = System.currentTimeMillis()
                         )
                         if (editId != null) vm.updateTransaction(tx) else vm.addTransaction(tx)
                         nav.popBackStack()

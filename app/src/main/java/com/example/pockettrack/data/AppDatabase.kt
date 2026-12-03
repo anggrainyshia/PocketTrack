@@ -8,11 +8,15 @@ import kotlinx.coroutines.CoroutineScope
 import kotlinx.coroutines.Dispatchers
 import kotlinx.coroutines.launch
 
-@Database(entities = [Transaction::class, Category::class, Budget::class], version = 2)
+@Database(
+    entities = [Transaction::class, Category::class, Budget::class, SavingsGoal::class],
+    version = 4
+)
 abstract class AppDatabase : RoomDatabase() {
     abstract fun transactionDao(): TransactionDao
     abstract fun categoryDao(): CategoryDao
     abstract fun budgetDao(): BudgetDao
+    abstract fun savingsGoalDao(): SavingsGoalDao
 
     companion object {
         @Volatile private var INSTANCE: AppDatabase? = null
@@ -29,10 +33,57 @@ abstract class AppDatabase : RoomDatabase() {
             }
         }
 
+        // Migration: adds the savings_goals table and the receipt-photo column
+        val MIGRATION_2_3 = object : Migration(2, 3) {
+            override fun migrate(db: SupportSQLiteDatabase) {
+                db.execSQL("ALTER TABLE transactions ADD COLUMN receiptUri TEXT")
+                db.execSQL(
+                    """
+                    CREATE TABLE IF NOT EXISTS savings_goals (
+                        id INTEGER PRIMARY KEY AUTOINCREMENT NOT NULL,
+                        name TEXT NOT NULL,
+                        icon TEXT NOT NULL,
+                        color TEXT NOT NULL,
+                        targetAmount REAL NOT NULL,
+                        savedAmount REAL NOT NULL DEFAULT 0.0,
+                        currency TEXT NOT NULL
+                    )
+                    """.trimIndent()
+                )
+            }
+        }
+
+        // Migration: adds syncId + updatedAt (Cloud Sync) to every synced table
+        val MIGRATION_3_4 = object : Migration(3, 4) {
+            override fun migrate(db: SupportSQLiteDatabase) {
+                val tables = listOf("transactions", "categories", "budgets", "savings_goals")
+                tables.forEach { table ->
+                    db.execSQL("ALTER TABLE $table ADD COLUMN syncId TEXT NOT NULL DEFAULT ''")
+                    db.execSQL("ALTER TABLE $table ADD COLUMN updatedAt INTEGER NOT NULL DEFAULT 0")
+                    backfillSyncIds(db, table)
+                }
+            }
+
+            private fun backfillSyncIds(db: SupportSQLiteDatabase, table: String) {
+                val now = System.currentTimeMillis()
+                val cursor = db.query("SELECT id FROM $table WHERE syncId = ''")
+                cursor.use {
+                    val ids = mutableListOf<Int>()
+                    while (it.moveToNext()) ids.add(it.getInt(0))
+                    ids.forEach { id ->
+                        db.execSQL(
+                            "UPDATE $table SET syncId = ?, updatedAt = ? WHERE id = ?",
+                            arrayOf(java.util.UUID.randomUUID().toString(), now, id)
+                        )
+                    }
+                }
+            }
+        }
+
         fun getDatabase(context: Context): AppDatabase =
             INSTANCE ?: synchronized(this) {
                 Room.databaseBuilder(context.applicationContext, AppDatabase::class.java, "pockettrack_v2")
-                    .addMigrations(MIGRATION_1_2)
+                    .addMigrations(MIGRATION_1_2, MIGRATION_2_3, MIGRATION_3_4)
                     .addCallback(object : Callback() {
                         override fun onCreate(db: SupportSQLiteDatabase) {
                             super.onCreate(db)
@@ -46,7 +97,9 @@ abstract class AppDatabase : RoomDatabase() {
                     .build().also { INSTANCE = it }
             }
 
-        private suspend fun seedCategories(dao: CategoryDao) {
+        // internal (not private): reused by AppRepository.clearAllLocalData() to
+        // restore usable default categories after a wipe (e.g. sign-out / account switch).
+        internal suspend fun seedCategories(dao: CategoryDao) {
             val defaults = listOf(
                 Category(name = "Food & Drink",   icon = "🍔", color = "#FF6B6B", type = "Expense"),
                 Category(name = "Transport",       icon = "🚗", color = "#4ECDC4", type = "Expense"),
